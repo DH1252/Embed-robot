@@ -1,0 +1,162 @@
+<mujoco model="self_balancing_robot">
+  <!--
+    Two-wheeled self-balancing robot MJCF modeled from self_balancing_assm.stl
+    Reference dimensions: 149.074 mm (W) x 97.223 mm (D) x 132.774 mm (H)
+    Wheels: 82 mm diameter (R_WHEEL = 0.041 m), 28 mm wide
+    Coordinate convention (matches main/sketch.cpp):
+      +X = forward, +Y = left (wheel axle axis), +Z = up
+      Positive pitch (+theta around +Y) tilts top forward (+X)
+      Positive wheel rotation (+phi around +Y) rolls robot forward (+X)
+  -->
+  <compiler angle="radian" autolimits="true" inertiafromgeom="true"/>
+
+  <!-- 800 Hz physics timestep = exact BMI160 ODR (DT_IMU = 0.00125 s) -->
+  <option timestep="0.00125" integrator="RK4" gravity="0 0 -9.81"/>
+
+  <visual>
+    <headlight diffuse="0.7 0.7 0.7" ambient="0.3 0.3 0.3" specular="0.15 0.15 0.15"/>
+    <rgba haze="0.15 0.22 0.30 1"/>
+    <global azimuth="135" elevation="-18"/>
+  </visual>
+
+  <asset>
+    <texture type="skybox" builtin="gradient" rgb1="0.22 0.28 0.36" rgb2="0.08 0.10 0.14" width="512" height="512"/>
+    <texture name="grid_tex" type="2d" builtin="checker" rgb1="0.22 0.24 0.27" rgb2="0.16 0.18 0.21"
+             width="512" height="512" mark="edge" markrgb="0.38 0.42 0.48"/>
+    <material name="grid_mat" texture="grid_tex" texrepeat="10 10" texuniform="true" reflectance="0.1"/>
+    <material name="chassis_mat" rgba="0.76 0.76 0.44 1" specular="0.25" shininess="0.3"/>
+    <material name="motor_mat" rgba="0.65 0.68 0.72 1" specular="0.6" shininess="0.6"/>
+    <material name="dark_mat" rgba="0.14 0.15 0.17 1" specular="0.2"/>
+    <material name="tire_mat" rgba="0.16 0.17 0.19 1" roughness="0.9"/>
+    <material name="rim_mat" rgba="0.78 0.80 0.84 1" specular="0.5"/>
+    <material name="spoke_mat" rgba="0.88 0.25 0.22 1"/>
+    <material name="pcb_green" rgba="0.10 0.48 0.20 1"/>
+    <material name="pcb_red" rgba="0.72 0.16 0.14 1"/>
+    <material name="pcb_purple" rgba="0.48 0.18 0.62 1"/>
+    <material name="cell_green" rgba="0.24 0.56 0.32 1"/>
+    <material name="oled_blue" rgba="0.12 0.32 0.64 1"/>
+    <material name="payload_mat" rgba="0.92 0.48 0.12 0.95"/>
+  </asset>
+
+  <default>
+    <geom condim="3" friction="1.0 0.005 0.0001"/>
+    <joint damping="0.0" armature="0.0"/>
+  </default>
+
+  <worldbody>
+    <light pos="0.5 -0.8 1.6" dir="-0.2 0.3 -1" directional="true"/>
+    <geom name="floor" type="plane" size="10 10 0.05" material="grid_mat"/>
+
+    <!-- Origin marker on floor (shows exact starting position & heading) -->
+    <site name="origin_marker" pos="0 0 0.001" size="0.02 0.02 0.001" type="box" rgba="0.2 0.85 0.4 0.55"/>
+
+    <!-- Main robot body: frame origin is at wheel axle centerline (z = R_WHEEL = 0.041 m) -->
+    <body name="chassis" pos="0 0 0.041">
+      <freejoint name="root_free"/>
+
+      <!-- ===== 3D-PRINTED CHASSIS (149.1 W x 97.2 D x 132.8 H mm, ~0.120 kg PLA) ===== -->
+      <!-- Bottom deck (above motors, z = +15.0 to +20.5 mm) -->
+      <geom name="deck_bottom" type="box" pos="0 0 0.01775" size="0.0400 0.07454 0.00275"
+            mass="0.024" material="chassis_mat"/>
+      <!-- Middle shelf (z = +56.5 to +61.5 mm) -->
+      <geom name="deck_middle" type="box" pos="0 0 0.05900" size="0.0435 0.06850 0.00250"
+            mass="0.020" material="chassis_mat"/>
+      <!-- Top deck (z = +113.5 to +118.8 mm) -->
+      <geom name="deck_top" type="box" pos="0 0 0.11615" size="0.04861 0.07454 0.00265"
+            mass="0.028" material="chassis_mat"/>
+      <!-- Left & right side walls (full 149.07 mm outer span, z = +17.5 to +116.0 mm) -->
+      <geom name="wall_left" type="box" pos="0 0.07154 0.0668" size="0.0443 0.0030 0.0493"
+            mass="0.020" material="chassis_mat"/>
+      <geom name="wall_right" type="box" pos="0 -0.07154 0.0668" size="0.0443 0.0030 0.0493"
+            mass="0.020" material="chassis_mat"/>
+      <!-- Left & right motor mount ears extending down to z = -14 mm around wheel axle -->
+      <geom name="ear_left_top" type="box" pos="0 0.0695 0.0080" size="0.0145 0.0030 0.0080"
+            mass="0.002" material="chassis_mat"/>
+      <geom name="ear_left_cap" type="cylinder" pos="0 0.0695 0.0" euler="1.5707963 0 0"
+            size="0.0140 0.0030" mass="0.002" material="chassis_mat"/>
+      <geom name="ear_right_top" type="box" pos="0 -0.0695 0.0080" size="0.0145 0.0030 0.0080"
+            mass="0.002" material="chassis_mat"/>
+      <geom name="ear_right_cap" type="cylinder" pos="0 -0.0695 0.0" euler="1.5707963 0 0"
+            size="0.0140 0.0030" mass="0.002" material="chassis_mat"/>
+
+      <!-- ===== INTERNAL ELECTRONICS & HARDWARE (total body mass = 0.550 kg excl. wheels) ===== -->
+      <!-- 2x 25 mm Geared DC Motors + rear magnetic encoders along axle (z = 0) -->
+      <geom name="motor_body_l" type="cylinder" pos="0 0.042 0" euler="1.5707963 0 0"
+            size="0.0125 0.024" mass="0.085" material="motor_mat"/>
+      <geom name="enc_cap_l" type="cylinder" pos="0 0.013 0" euler="1.5707963 0 0"
+            size="0.0120 0.005" mass="0.005" material="dark_mat"/>
+      <geom name="motor_body_r" type="cylinder" pos="0 -0.042 0" euler="1.5707963 0 0"
+            size="0.0125 0.024" mass="0.085" material="motor_mat"/>
+      <geom name="enc_cap_r" type="cylinder" pos="0 -0.013 0" euler="1.5707963 0 0"
+            size="0.0120 0.005" mass="0.005" material="dark_mat"/>
+
+      <!-- Lower deck: Motor driver board -->
+      <geom name="motor_driver_pcb" type="box" pos="0 0 0.0245" size="0.021 0.022 0.004"
+            mass="0.025" material="pcb_red"/>
+
+      <!-- Middle shelf: ESP32-S3 DevKitC-1 + BMI160 IMU breakout -->
+      <geom name="esp32_pcb" type="box" pos="0 -0.022 0.0640" size="0.028 0.014 0.0025"
+            mass="0.025" material="pcb_green"/>
+      <geom name="bmi160_pcb" type="box" pos="0 0.018 0.0630" size="0.009 0.007 0.0015"
+            mass="0.010" material="pcb_purple"/>
+
+      <!-- Upper bay: 3S 18650 battery holder + cells -->
+      <geom name="batt_holder" type="box" pos="0 0 0.0840" size="0.038 0.030 0.011"
+            mass="0.025" material="dark_mat"/>
+      <geom name="batt_cell_1" type="cylinder" pos="0 0.019 0.0860" euler="0 1.5707963 0"
+            size="0.009 0.0325" mass="0.050" material="cell_green"/>
+      <geom name="batt_cell_2" type="cylinder" pos="0 0.000 0.0860" euler="0 1.5707963 0"
+            size="0.009 0.0325" mass="0.050" material="cell_green"/>
+      <geom name="batt_cell_3" type="cylinder" pos="0 -0.019 0.0860" euler="0 1.5707963 0"
+            size="0.009 0.0325" mass="0.050" material="cell_green"/>
+
+      <!-- Top face: OLED module + status/switch hardware -->
+      <geom name="oled_module" type="box" pos="0 0 0.1205" size="0.014 0.014 0.002"
+            mass="0.015" material="oled_blue"/>
+
+      <!-- Optional top payload (invisible & massless by default; enabled via simulate.py CLI) -->
+      <body name="payload" pos="0 0 0.130">
+        <geom name="payload_geom" type="box" size="0.022 0.022 0.011"
+              mass="1e-6" rgba="0.92 0.48 0.12 0.0" contype="0" conaffinity="0"/>
+      </body>
+
+      <!-- BMI160 IMU sensor site on middle shelf -->
+      <site name="imu_site" pos="0 0.018 0.0630" size="0.003" rgba="0.9 0.2 0.9 0.8"/>
+
+      <!-- ===== 82 mm WHEELS (R_WHEEL = 0.041 m, 28 mm wide, 0.040 kg each) ===== -->
+      <body name="wheel_left" pos="0 0.091 0">
+        <joint name="wheel_l_joint" type="hinge" axis="0 1 0" damping="1e-4" armature="5e-5"/>
+        <geom name="tire_l" type="cylinder" euler="1.5707963 0 0" size="0.041 0.014"
+              mass="0.040" material="tire_mat"/>
+        <geom name="rim_l" type="cylinder" euler="1.5707963 0 0" size="0.026 0.0145"
+              mass="0" contype="0" conaffinity="0" material="rim_mat"/>
+        <geom name="spoke_l" type="box" pos="0.015 0.0146 0" size="0.018 0.0008 0.003"
+              mass="0" contype="0" conaffinity="0" material="spoke_mat"/>
+      </body>
+
+      <body name="wheel_right" pos="0 -0.091 0">
+        <joint name="wheel_r_joint" type="hinge" axis="0 1 0" damping="1e-4" armature="5e-5"/>
+        <geom name="tire_r" type="cylinder" euler="1.5707963 0 0" size="0.041 0.014"
+              mass="0.040" material="tire_mat"/>
+        <geom name="rim_r" type="cylinder" euler="1.5707963 0 0" size="0.026 0.0145"
+              mass="0" contype="0" conaffinity="0" material="rim_mat"/>
+        <geom name="spoke_r" type="box" pos="0.015 -0.0146 0" size="0.018 0.0008 0.003"
+              mass="0" contype="0" conaffinity="0" material="spoke_mat"/>
+      </body>
+    </body>
+  </worldbody>
+
+  <actuator>
+    <motor name="motor_l" joint="wheel_l_joint" gear="1" ctrllimited="true" ctrlrange="-2.0 2.0"/>
+    <motor name="motor_r" joint="wheel_r_joint" gear="1" ctrllimited="true" ctrlrange="-2.0 2.0"/>
+  </actuator>
+
+  <sensor>
+    <accelerometer name="imu_acc" site="imu_site"/>
+    <gyro name="imu_gyr" site="imu_site"/>
+    <jointpos name="enc_l_pos" joint="wheel_l_joint"/>
+    <jointpos name="enc_r_pos" joint="wheel_r_joint"/>
+    <jointvel name="enc_l_vel" joint="wheel_l_joint"/>
+    <jointvel name="enc_r_vel" joint="wheel_r_joint"/>
+  </sensor>
+</mujoco>

@@ -1,6 +1,15 @@
-# esp-idf
+# esp-idf / platformio build artifacts
 sdkconfig.old
 sdkconfig
+sdkconfig.esp32*
+managed_components/
+dependencies.lock
+.pio/
+
+# python simulation venv
+sim/.venv/
+sim/__pycache__/
+sim/*.png
 
 # misc
 .pioenvs

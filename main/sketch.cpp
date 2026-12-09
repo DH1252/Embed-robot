@@ -1,321 +1,856 @@
-// SPDX-License-Identifier: Apache-2.0
-// Copyright 2021 Ricardo Quesada
-// http://retro.moe/unijoysticle2
-
-#include "sdkconfig.h"
-
 #include <Arduino.h>
 #include <Bluepad32.h>
+#include <INA226.h>
+#include <Wire.h>
+#include <bmi160.h>
+#include <math.h>
+#include "driver/gpio.h"
+#include "driver/pulse_cnt.h"
+#include "esp_dsp.h"
 
-//
-// README FIRST, README FIRST, README FIRST
-//
-// Bluepad32 has a built-in interactive console.
-// By default, it is enabled (hey, this is a great feature!).
-// But it is incompatible with Arduino "Serial" class.
-//
-// Instead of using "Serial" you can use Bluepad32 "Console" class instead.
-// It is somewhat similar to Serial but not exactly the same.
-//
-// Should you want to still use "Serial", you have to disable the Bluepad32's console
-// from "sdkconfig.defaults" with:
-//    CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE=n
+// ==================== PIN DEFINITIONS (ESP32-S3-N16R8) ====================
+// DFRobot Gravity BMI160 (SEN0250) on dedicated I2C1 / Wire1 (Core 1)
+// Wire: + -> 3.3V (NOT 5V, onboard level-shifter pulls SDA/SCL to VIN), - -> GND,
+//       D (SDA) -> GPIO 11, C (SCL) -> GPIO 12, INT1 -> GPIO 9 (CSB & SDO pulled high on-board -> 0x69)
+constexpr int PIN_IMU_SDA  = 11;
+constexpr int PIN_IMU_SCL  = 12;
+constexpr int PIN_IMU_INT1 = 9;
 
-ControllerPtr myControllers[BP32_MAX_GAMEPADS];
+// TB6612FNG
+constexpr int PIN_PWMA = 4;
+constexpr int PIN_AIN1 = 5;
+constexpr int PIN_AIN2 = 6;
+constexpr int PIN_PWMB = 7;
+constexpr int PIN_BIN1 = 15;
+constexpr int PIN_BIN2 = 16;
+constexpr int PIN_STBY = 17;
 
-// This callback gets called any time a new gamepad is connected.
-// Up to 4 gamepads can be connected at the same time.
-void onConnectedController(ControllerPtr ctl) {
-    bool foundEmptySlot = false;
-    for (int i = 0; i < BP32_MAX_GAMEPADS; i++) {
-        if (myControllers[i] == nullptr) {
-            Console.printf("CALLBACK: Controller is connected, index=%d\n", i);
-            // Additionally, you can get certain gamepad properties like:
-            // Model, VID, PID, BTAddr, flags, etc.
-            ControllerProperties properties = ctl->getProperties();
-            Console.printf("Controller model: %s, VID=0x%04x, PID=0x%04x\n", ctl->getModelName(), properties.vendor_id,
-                           properties.product_id);
-            myControllers[i] = ctl;
-            foundEmptySlot = true;
-            break;
-        }
+// Quadrature Encoders (3.3V powered)
+constexpr int PIN_ENC_L_A = 18;
+constexpr int PIN_ENC_L_B = 21;
+constexpr int PIN_ENC_R_A = 38;
+constexpr int PIN_ENC_R_B = 39;
+
+// INA226 (I2C0 on Core 0)
+constexpr int PIN_I2C_SDA = 41;
+constexpr int PIN_I2C_SCL = 42;
+
+// ==================== TIMING & PHYSICAL PARAMETERS ====================
+constexpr float  FS_IMU      = 800.0f;         // BMI160 I2C1 + Biquad + Attitude KF (Hz)
+constexpr float  DT_IMU      = 1.0f / FS_IMU;  // 0.00125 s
+constexpr double TS_CTRL     = 0.0025;         // 400 Hz LQI + Velocity KF (2:1 decimation)
+constexpr uint32_t IMU_DRDY_TIMEOUT_MS = 50;   // Failsafe motor cutoff if IMU stops firing
+constexpr int      IMU_MAX_CONSEC_FAILS = 10;  // Failsafe cutoff after 10 bad I2C reads (~12.5 ms)
+
+constexpr double M_BODY      = 0.55;           // Body mass excl. wheels (kg)
+constexpr double M_WHEEL     = 0.04;           // Single wheel + hub mass (kg)
+constexpr double R_WHEEL     = 0.041;          // Wheel radius (m) -> 82 mm
+constexpr double HALF_TRACK  = 0.091;          // Half wheel-to-wheel track (m) -> 182 mm track
+constexpr double L_COM       = 0.050;          // Axle-to-CoM height (m) from 149x97x133 mm CAD
+constexpr double I_BODY      = 0.0012;         // Body pitch inertia at CoM (kg*m^2) from CAD
+constexpr double I_ROTOR_REFL = 5.0e-5;        // Reflected 1:46.8 motor rotor inertia per wheel (kg*m^2)
+constexpr double I_WHEEL     = 0.5 * M_WHEEL * R_WHEEL * R_WHEEL + I_ROTOR_REFL;
+constexpr double R_MOTOR     = 24.0;           // Effective resistance incl. 1:46.8 gearbox efficiency (4.4 kg*cm @ 12V)
+constexpr double KT_MOTOR    = 0.88;           // 12V 130 RPM (13.6 rad/s no-load) -> Ke = 0.88 V/(rad/s)
+constexpr double GRAVITY     = 9.81;
+
+// 4x quadrature CPR: 11 PPR * 4 * 46.8 = 2059.2 (130 RPM JGA25-370, 1:46.8)
+constexpr float CPR_WHEEL       = 2059.2f;
+constexpr float METERS_PER_TICK = (2.0f * (float)M_PI * (float)R_WHEEL) / CPR_WHEEL;
+
+constexpr int LEFT_ENC_SIGN  =  1;
+constexpr int RIGHT_ENC_SIGN = -1;
+
+struct MotorChannel {
+    int in1;
+    int in2;
+    int pwm;
+    int sign;
+};
+
+constexpr MotorChannel MOTOR_L = { PIN_AIN1, PIN_AIN2, PIN_PWMA,  1 };
+constexpr MotorChannel MOTOR_R = { PIN_BIN1, PIN_BIN2, PIN_PWMB, -1 };
+
+// ==================== LQI, FILTER, BATTERY & GAMEPAD SETTINGS ====================
+// 1 = Tight standstill hold (minimal in-place jitter), 0 = Snappier balanced driving
+#define TUNING_PRESET_STANDSTILL 1
+
+constexpr int   LQI_STATES         = 5;        // [pos, vel, theta, thetaDot, int_pos]
+#if TUNING_PRESET_STANDSTILL
+constexpr float Q_DIAG[LQI_STATES] = { 50.0f, 15.0f, 220.0f, 2.0f, 15.0f };
+constexpr float R_WEIGHT           = 5.0f;
+#else
+constexpr float Q_DIAG[LQI_STATES] = { 15.0f, 8.0f, 200.0f, 2.0f, 6.0f };
+constexpr float R_WEIGHT           = 4.0f;
+#endif
+constexpr float MAX_POS_INT_MS     = 3.5f;     // Anti-windup clamp (m*s, ~9.5 deg CoM trim @ 130 RPM)
+
+constexpr float ACC_LPF_HZ         = 45.0f;
+constexpr float GYR_LPF_HZ         = 80.0f;
+constexpr float BUTTERWORTH_Q      = 0.70710678f;
+
+constexpr float THETA_OFFSET_RAD   = 0.0f;
+constexpr float TILT_CUTOFF_RAD    = 0.65f;    // ~37 deg shutdown
+constexpr float REENGAGE_TILT_RAD  = 0.15f;    // ~8.6 deg upright re-arm
+constexpr float TILT_PRIO_START_RAD = 0.14f;   // ~8 deg: start relaxing position hold
+constexpr float TILT_PRIO_FULL_RAD  = 0.38f;   // ~22 deg: 100% pitch/velocity priority
+constexpr float DEADBAND_DUTY      = 0.04f;    // Set to ~80-90% of measured floor breakaway duty
+constexpr float U_DEADBAND_MIN     = 0.30f;    // Smooth ramp window (V) through zero crossing (130 RPM)
+
+// 3S 18650 INA226 voltage protection
+constexpr float V_BATT_FALLBACK    = 11.4f;    // Used if INA226 fails to respond
+constexpr float V_BATT_CUTOFF      = 9.9f;     // 3.3 V/cell undervoltage cutoff
+constexpr float V_BATT_SAFE_FLOOR  = 8.5f;     // Guard against divide-by-zero / bad read
+constexpr float V_BATT_VALID_MIN   = 6.0f;
+constexpr float V_BATT_VALID_MAX   = 14.0f;
+constexpr int   LOW_BATT_TICKS     = 30;       // 30 * 50 ms = 1.5 s debounce
+
+// Gamepad & yaw PI limits (130 RPM no-load top speed ~0.53 m/s @ 11.4 V -> cap cmd at 0.30 m/s for headroom)
+constexpr float MAX_SPEED_MPS      = 0.30f;
+constexpr float MAX_ACCEL_MPS2     = 0.60f;
+constexpr float MAX_POS_LAG_M      = 0.15f;
+constexpr float MAX_VEL_FB_MPS     = 0.25f;    // Cap excess velocity-braking error to prevent shove backflip
+constexpr float ACC_1G_LSB         = 16384.0f; // BMI160 ±2g scale (LSB/g) for upright accZ check
+constexpr float MAX_YAW_RADS       = 1.80f;    // Matches 130 RPM MAX_YAW_VOLTS = 3.50 V linearly
+constexpr float KP_YAW_RATE        = 1.80f;
+constexpr float KI_YAW_RATE        = 4.50f;
+constexpr float MAX_YAW_VOLTS      = 3.50f;
+constexpr float MAX_YAW_INT_RAD    = 1.50f;    // Yaw PI anti-windup clamp (rad)
+constexpr float TRIGGER_DEADZONE   = 0.05f;
+constexpr float STICK_DEADZONE     = 0.08f;
+
+constexpr int   PWM_FREQ_HZ        = 25000;
+constexpr int   PWM_RES_BITS       = 10;
+constexpr int   PWM_MAX            = (1 << PWM_RES_BITS) - 1;
+
+constexpr float   GYRO_LSB_TO_RADS    = ((float)M_PI / 180.0f) / 65.6f; // ±500 dps
+constexpr uint8_t BMI160_ADDR_PRIMARY = 0x69;            // DFRobot Gravity SEN0250 default (SDO pulled high)
+constexpr uint8_t BMI160_ADDR_ALT     = BMI160_I2C_ADDR; // 0x68 if SDO tied to GND
+constexpr uint8_t INA226_ADDR         = 0x40;
+
+// ==================== UTILITIES & DATA TYPES ====================
+static inline float clampf(float x, float lo, float hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+static inline float tiltPosWeight(float absTheta) {
+    return clampf((TILT_PRIO_FULL_RAD - absTheta) / (TILT_PRIO_FULL_RAD - TILT_PRIO_START_RAD), 0.0f, 1.0f);
+}
+
+static float applyDeadzone(float val, float dz) {
+    float mag = fabsf(val);
+    if (mag < dz) return 0.0f;
+    float scaled = (mag - dz) / (1.0f - dz);
+    return (val > 0.0f) ? scaled : -scaled;
+}
+
+struct ImuSample {
+    float gyrP;
+    float gyrY;
+    float accX;
+    float accZ;
+};
+
+struct ControlCmd {
+    float vel = 0.0f;
+    float yaw = 0.0f;
+};
+
+struct Telemetry {
+    float theta  = 0.0f;
+    float pos    = 0.0f;
+    float vel    = 0.0f;
+    float posInt = 0.0f;
+    float u      = 0.0f;
+};
+
+// ==================== INLINE 2x2 FPU KALMAN FILTERS ====================
+struct AttitudeKalman {
+    float angle = 0.0f, bias = 0.0f;
+    float P00 = 1e-4f, P01 = 0.0f, P10 = 0.0f, P11 = 1e-5f;
+    float Q_angle = 2e-5f, Q_bias = 1e-6f, R_measure = 0.35f;
+
+    float update(float accelAngle, float gyroRate, float dt) {
+        angle += dt * (gyroRate - bias);
+        float p00 = P00 + dt * (dt * P11 - P01 - P10 + Q_angle);
+        float p01 = P01 - dt * P11;
+        float p10 = P10 - dt * P11;
+        float p11 = P11 + Q_bias * dt;
+
+        float S  = p00 + R_measure;
+        float K0 = p00 / S;
+        float K1 = p10 / S;
+        float y  = accelAngle - angle;
+        // Wrap innovation to [-pi, +pi] so tumbles past +-180 deg never corrupt bias
+        while (y >  (float)M_PI) y -= 2.0f * (float)M_PI;
+        while (y < -(float)M_PI) y += 2.0f * (float)M_PI;
+
+        angle += K0 * y;
+        while (angle >  (float)M_PI) angle -= 2.0f * (float)M_PI;
+        while (angle < -(float)M_PI) angle += 2.0f * (float)M_PI;
+        bias  += K1 * y;
+
+        P00 = (1.0f - K0) * p00;
+        P01 = (1.0f - K0) * p01;
+        P10 = p10 - K1 * p00;
+        P11 = p11 - K1 * p01;
+        return angle;
     }
-    if (!foundEmptySlot) {
-        Console.println("CALLBACK: Controller connected, but could not found empty slot");
+};
+
+struct VelocityKalman {
+    float pos = 0.0f, vel = 0.0f;
+    float P00 = 1e-4f, P01 = 0.0f, P10 = 0.0f, P11 = 1e-2f;
+    float Q_pos = 1e-6f, Q_vel = 5e-2f, R_pos = 1e-5f;
+
+    float update(float measPos, float dt) {
+        pos += dt * vel;
+        float p00 = P00 + dt * (P10 + P01) + dt * dt * P11 + Q_pos;
+        float p01 = P01 + dt * P11;
+        float p10 = P10 + dt * P11;
+        float p11 = P11 + Q_vel;
+
+        float S  = p00 + R_pos;
+        float K0 = p00 / S;
+        float K1 = p10 / S;
+        float y  = measPos - pos;
+
+        pos += K0 * y;
+        vel += K1 * y;
+
+        P00 = (1.0f - K0) * p00;
+        P01 = (1.0f - K0) * p01;
+        P10 = p10 - K1 * p00;
+        P11 = p11 - K1 * p01;
+        return vel;
+    }
+
+    void reset(float initPos = 0.0f) {
+        pos = initPos;
+        vel = 0.0f;
+        P00 = 1e-4f;
+        P01 = P10 = 0.0f;
+        P11 = 1e-2f;
+    }
+};
+
+// ==================== GLOBALS ====================
+alignas(16) float K_lqi[LQI_STATES] = {0};
+alignas(16) float coefAcc[5], coefGyr[5];
+alignas(16) float wAccX[2] = {0}, wAccZ[2] = {0};
+alignas(16) float wGyrP[2] = {0}, wGyrY[2] = {0};
+
+AttitudeKalman attKF;
+VelocityKalman velKF;
+float yawGyroBias = 0.0f;
+
+struct bmi160_dev bmi160Dev = {};
+INA226 ina226(INA226_ADDR, &Wire);
+
+pcnt_unit_handle_t pcntLeft  = nullptr;
+pcnt_unit_handle_t pcntRight = nullptr;
+
+TaskHandle_t ctrlTaskHandle = nullptr;
+ControllerPtr activeCtl     = nullptr;
+
+portMUX_TYPE sharedMux = portMUX_INITIALIZER_UNLOCKED;
+ControlCmd sharedCmd;
+Telemetry  sharedTel;
+
+volatile float vBatt        = V_BATT_FALLBACK;
+volatile bool  inaOk        = false;
+volatile bool  lowBattFault = false;
+volatile bool  isBalancing  = false;
+
+static inline float safeBatteryVoltage() {
+    float vb = vBatt;
+    return (vb < V_BATT_SAFE_FLOOR) ? V_BATT_SAFE_FLOOR : vb;
+}
+
+// ==================== INA226 I2C DRIVER (CORE 0, RobTillaart/INA226) ====================
+bool initINA226() {
+    Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
+    Wire.setTimeOut(5); // Prevent an I2C bus fault from stalling BLE
+
+    if (!ina226.begin()) return false;
+    ina226.setAverage(INA226_16_SAMPLES);
+    ina226.setBusVoltageConversionTime(INA226_1100_us);
+    ina226.setModeBusContinuous();
+    return (ina226.getLastError() == 0);
+}
+
+bool readValidBatteryVoltage(float &voltsOut) {
+    float v = ina226.getBusVoltage();
+    if (ina226.getLastError() != 0) return false;
+    if (v <= V_BATT_VALID_MIN || v >= V_BATT_VALID_MAX) return false;
+    voltsOut = v;
+    return true;
+}
+
+// ==================== BLUEPAD32 CALLBACKS (CORE 0) ====================
+void onConnectedController(ControllerPtr ctl) {
+    if (activeCtl == nullptr) {
+        activeCtl = ctl;
+        Serial.println("BLE Gamepad connected.");
     }
 }
 
 void onDisconnectedController(ControllerPtr ctl) {
-    bool foundController = false;
+    if (activeCtl == ctl) {
+        activeCtl = nullptr;
+        portENTER_CRITICAL(&sharedMux);
+        sharedCmd = {};
+        portEXIT_CRITICAL(&sharedMux);
+        Serial.println("BLE Gamepad disconnected.");
+    }
+}
 
-    for (int i = 0; i < BP32_MAX_GAMEPADS; i++) {
-        if (myControllers[i] == ctl) {
-            Console.printf("CALLBACK: Controller disconnected from index=%d\n", i);
-            myControllers[i] = nullptr;
-            foundController = true;
-            break;
+// ==================== ESP-DSP ACCELERATED 5-STATE LQI DARE SOLVER ====================
+static void matMul5Double(const double A[LQI_STATES][LQI_STATES],
+                          const double B[LQI_STATES][LQI_STATES],
+                          double C[LQI_STATES][LQI_STATES]) {
+    for (int i = 0; i < LQI_STATES; ++i) {
+        for (int j = 0; j < LQI_STATES; ++j) {
+            double sum = 0.0;
+            for (int k = 0; k < LQI_STATES; ++k) sum += A[i][k] * B[k][j];
+            C[i][j] = sum;
         }
     }
-
-    if (!foundController) {
-        Console.println("CALLBACK: Controller disconnected, but not found in myControllers");
-    }
 }
 
-void dumpGamepad(ControllerPtr ctl) {
-    Console.printf(
-        "idx=%d, dpad: 0x%02x, buttons: 0x%04x, axis L: %4d, %4d, axis R: %4d, %4d, brake: %4d, throttle: %4d, "
-        "misc: 0x%02x, gyro x:%6d y:%6d z:%6d, accel x:%6d y:%6d z:%6d\n",
-        ctl->index(),        // Controller Index
-        ctl->dpad(),         // D-pad
-        ctl->buttons(),      // bitmask of pressed buttons
-        ctl->axisX(),        // (-511 - 512) left X Axis
-        ctl->axisY(),        // (-511 - 512) left Y axis
-        ctl->axisRX(),       // (-511 - 512) right X axis
-        ctl->axisRY(),       // (-511 - 512) right Y axis
-        ctl->brake(),        // (0 - 1023): brake button
-        ctl->throttle(),     // (0 - 1023): throttle (AKA gas) button
-        ctl->miscButtons(),  // bitmask of pressed "misc" buttons
-        ctl->gyroX(),        // Gyro X
-        ctl->gyroY(),        // Gyro Y
-        ctl->gyroZ(),        // Gyro Z
-        ctl->accelX(),       // Accelerometer X
-        ctl->accelY(),       // Accelerometer Y
-        ctl->accelZ()        // Accelerometer Z
-    );
-}
+void computeLQI_ESPDSP(float K_out[LQI_STATES]) {
+    double M_eff = M_BODY + 2.0 * M_WHEEL + (2.0 * I_WHEEL) / (R_WHEEL * R_WHEEL);
+    double J_eff = I_BODY + M_BODY * L_COM * L_COM;
+    double det   = M_eff * J_eff - (M_BODY * L_COM) * (M_BODY * L_COM);
 
-void dumpMouse(ControllerPtr ctl) {
-    Console.printf("idx=%d, buttons: 0x%04x, scrollWheel=0x%04x, delta X: %4d, delta Y: %4d\n",
-                   ctl->index(),        // Controller Index
-                   ctl->buttons(),      // bitmask of pressed buttons
-                   ctl->scrollWheel(),  // Scroll Wheel
-                   ctl->deltaX(),       // (-511 - 512) left X Axis
-                   ctl->deltaY()        // (-511 - 512) left Y axis
-    );
-}
+    double alpha = (2.0 * KT_MOTOR) / R_MOTOR;
+    double beta  = (2.0 * KT_MOTOR * KT_MOTOR) / R_MOTOR;
+    double c_p   = (J_eff / R_WHEEL + M_BODY * L_COM) / det;
+    double c_th  = (M_eff + M_BODY * L_COM / R_WHEEL) / det;
 
-void dumpKeyboard(ControllerPtr ctl) {
-    static const char* key_names[] = {
-        // clang-format off
-        // To avoid having too much noise in this file, only a few keys are mapped to strings.
-        // Starts with "A", which is offset 4.
-        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V",
-        "W", "X", "Y", "Z", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
-        // Special keys
-        "Enter", "Escape", "Backspace", "Tab", "Spacebar", "Underscore", "Equal", "OpenBracket", "CloseBracket",
-        "Backslash", "Tilde", "SemiColon", "Quote", "GraveAccent", "Comma", "Dot", "Slash", "CapsLock",
-        // Function keys
-        "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
-        // Cursors and others
-        "PrintScreen", "ScrollLock", "Pause", "Insert", "Home", "PageUp", "Delete", "End", "PageDown",
-        "RightArrow", "LeftArrow", "DownArrow", "UpArrow",
-        // clang-format on
+    // Augmented state x = [pos, vel, theta, thetaDot, int_pos], d(int_pos)/dt = pos
+    double Ac[LQI_STATES][LQI_STATES] = {
+        {0.0, 1.0, 0.0, 0.0, 0.0},
+        {0.0, -c_p * beta / R_WHEEL, -(M_BODY * L_COM) * (M_BODY * L_COM) * GRAVITY / det,  c_p * beta, 0.0},
+        {0.0, 0.0, 0.0, 1.0, 0.0},
+        {0.0,  c_th * beta / R_WHEEL, M_eff * M_BODY * GRAVITY * L_COM / det,              -c_th * beta, 0.0},
+        {1.0, 0.0, 0.0, 0.0, 0.0}
     };
-    static const char* modifier_names[] = {
-        // clang-format off
-        // From 0xe0 to 0xe7
-        "Left Control", "Left Shift", "Left Alt", "Left Meta",
-        "Right Control", "Right Shift", "Right Alt", "Right Meta",
-        // clang-format on
-    };
-    Console.printf("idx=%d, Pressed keys: ", ctl->index());
-    for (int key = Keyboard_A; key <= Keyboard_UpArrow; key++) {
-        if (ctl->isKeyPressed(static_cast<KeyboardKey>(key))) {
-            const char* keyName = key_names[key - 4];
-            Console.printf("%s,", keyName);
-        }
+    double Bc[LQI_STATES] = { 0.0, c_p * alpha, 0.0, -c_th * alpha, 0.0 };
+
+    // 4th-order Taylor ZOH discretization: Ad = exp(Ac*Ts), Bd = (int_0^Ts exp(Ac*t) dt) * Bc
+    double Ad_d[LQI_STATES][LQI_STATES] = {{0}}, term[LQI_STATES][LQI_STATES] = {{0}};
+    double next[LQI_STATES][LQI_STATES] = {{0}}, B_acc[LQI_STATES][LQI_STATES] = {{0}};
+    for (int i = 0; i < LQI_STATES; ++i) {
+        Ad_d[i][i]  = 1.0;
+        term[i][i]  = 1.0;
+        B_acc[i][i] = TS_CTRL;
     }
-    for (int key = Keyboard_LeftControl; key <= Keyboard_RightMeta; key++) {
-        if (ctl->isKeyPressed(static_cast<KeyboardKey>(key))) {
-            const char* keyName = modifier_names[key - 0xe0];
-            Console.printf("%s,", keyName);
-        }
-    }
-    Console.printf("\n");
-}
-
-void dumpBalanceBoard(ControllerPtr ctl) {
-    Console.printf("idx=%d,  TL=%u, TR=%u, BL=%u, BR=%u, temperature=%d\n",
-                   ctl->index(),        // Controller Index
-                   ctl->topLeft(),      // top-left scale
-                   ctl->topRight(),     // top-right scale
-                   ctl->bottomLeft(),   // bottom-left scale
-                   ctl->bottomRight(),  // bottom-right scale
-                   ctl->temperature()   // temperature: used to adjust the scale value's precision
-    );
-}
-
-void processGamepad(ControllerPtr ctl) {
-    // There are different ways to query whether a button is pressed.
-    // By query each button individually:
-    //  a(), b(), x(), y(), l1(), etc...
-    if (ctl->a()) {
-        static int colorIdx = 0;
-        // Some gamepads like DS4 and DualSense support changing the color LED.
-        // It is possible to change it by calling:
-        switch (colorIdx % 3) {
-            case 0:
-                // Red
-                ctl->setColorLED(255, 0, 0);
-                break;
-            case 1:
-                // Green
-                ctl->setColorLED(0, 255, 0);
-                break;
-            case 2:
-                // Blue
-                ctl->setColorLED(0, 0, 255);
-                break;
-        }
-        colorIdx++;
-    }
-
-    if (ctl->b()) {
-        // Turn on the 4 LED. Each bit represents one LED.
-        static int led = 0;
-        led++;
-        // Some gamepads like the DS3, DualSense, Nintendo Wii, Nintendo Switch
-        // support changing the "Player LEDs": those 4 LEDs that usually indicate
-        // the "gamepad seat".
-        // It is possible to change them by calling:
-        ctl->setPlayerLEDs(led & 0x0f);
-    }
-
-    if (ctl->x()) {
-        // Some gamepads like DS3, DS4, DualSense, Switch, Xbox One S, Stadia support rumble.
-        // It is possible to set it by calling:
-        // Some controllers have two motors: "strong motor", "weak motor".
-        // It is possible to control them independently.
-        ctl->playDualRumble(0 /* delayedStartMs */, 250 /* durationMs */, 0x80 /* weakMagnitude */,
-                            0x40 /* strongMagnitude */);
-    }
-
-    // Another way to query controller data is by getting the buttons() function.
-    // See how the different "dump*" functions dump the Controller info.
-    dumpGamepad(ctl);
-
-    // See ArduinoController.h for all the available functions.
-}
-
-void processMouse(ControllerPtr ctl) {
-    // This is just an example.
-    if (ctl->scrollWheel() > 0) {
-        // Do Something
-    } else if (ctl->scrollWheel() < 0) {
-        // Do something else
-    }
-
-    // See "dumpMouse" for possible things to query.
-    dumpMouse(ctl);
-}
-
-void processKeyboard(ControllerPtr ctl) {
-    if (!ctl->isAnyKeyPressed())
-        return;
-
-    // This is just an example.
-    if (ctl->isKeyPressed(Keyboard_A)) {
-        // Do Something
-        Console.println("Key 'A' pressed");
-    }
-
-    // Don't do "else" here.
-    // Multiple keys can be pressed at the same time.
-    if (ctl->isKeyPressed(Keyboard_LeftShift)) {
-        // Do something else
-        Console.println("Key 'LEFT SHIFT' pressed");
-    }
-
-    // Don't do "else" here.
-    // Multiple keys can be pressed at the same time.
-    if (ctl->isKeyPressed(Keyboard_LeftArrow)) {
-        // Do something else
-        Console.println("Key 'Left Arrow' pressed");
-    }
-
-    // See "dumpKeyboard" for possible things to query.
-    dumpKeyboard(ctl);
-}
-
-void processBalanceBoard(ControllerPtr ctl) {
-    // This is just an example.
-    if (ctl->topLeft() > 10000) {
-        // Do Something
-    }
-
-    // See "dumpBalanceBoard" for possible things to query.
-    dumpBalanceBoard(ctl);
-}
-
-void processControllers() {
-    for (auto myController : myControllers) {
-        if (myController && myController->isConnected() && myController->hasData()) {
-            if (myController->isGamepad()) {
-                processGamepad(myController);
-            } else if (myController->isMouse()) {
-                processMouse(myController);
-            } else if (myController->isKeyboard()) {
-                processKeyboard(myController);
-            } else if (myController->isBalanceBoard()) {
-                processBalanceBoard(myController);
-            } else {
-                Console.printf("Unsupported controller\n");
+    for (int n = 1; n <= 4; ++n) {
+        matMul5Double(term, Ac, next);
+        double scale = TS_CTRL / (double)n;
+        for (int i = 0; i < LQI_STATES; ++i) {
+            for (int j = 0; j < LQI_STATES; ++j) {
+                term[i][j]  = next[i][j] * scale;
+                Ad_d[i][j] += term[i][j];
+                if (n < 4) B_acc[i][j] += term[i][j] * (TS_CTRL / (double)(n + 1));
             }
         }
     }
+
+    constexpr int N2 = LQI_STATES * LQI_STATES;
+    alignas(16) float Ad[N2], AdT[N2], Bd[LQI_STATES];
+    alignas(16) float P[N2] = {0}, PA[N2], AtPA[N2], Kterm[N2];
+    alignas(16) float PB[LQI_STATES], AtPB[LQI_STATES], BtPA[LQI_STATES], K[LQI_STATES] = {0};
+
+    for (int i = 0; i < LQI_STATES; ++i) {
+        double bd = 0.0;
+        for (int j = 0; j < LQI_STATES; ++j) {
+            Ad[i * LQI_STATES + j]  = (float)Ad_d[i][j];
+            AdT[j * LQI_STATES + i] = (float)Ad_d[i][j];
+            bd += B_acc[i][j] * Bc[j];
+        }
+        Bd[i] = (float)bd;
+        P[i * LQI_STATES + i] = Q_DIAG[i];
+    }
+
+    for (int iter = 0; iter < 6000; ++iter) {
+        dspm_mult_f32(P, Bd, PB, LQI_STATES, LQI_STATES, 1);
+
+        float bt_pb = 0.0f;
+        dsps_dotprod_f32(Bd, PB, &bt_pb, LQI_STATES);
+        float invS = 1.0f / (R_WEIGHT + bt_pb);
+
+        dspm_mult_f32(P, Ad, PA, LQI_STATES, LQI_STATES, LQI_STATES);
+        dspm_mult_f32(AdT, PA, AtPA, LQI_STATES, LQI_STATES, LQI_STATES);
+        dspm_mult_f32(AdT, PB, AtPB, LQI_STATES, LQI_STATES, 1);
+        dspm_mult_f32(Bd, PA, BtPA, 1, LQI_STATES, LQI_STATES);
+
+        for (int j = 0; j < LQI_STATES; ++j) K[j] = BtPA[j] * invS;
+
+        dspm_mult_f32(AtPB, K, Kterm, LQI_STATES, 1, LQI_STATES);
+
+        float maxDiff = 0.0f, maxVal = 1.0f;
+        for (int i = 0; i < LQI_STATES; ++i) {
+            for (int j = i; j < LQI_STATES; ++j) {
+                float q_ij = (i == j) ? Q_DIAG[i] : 0.0f;
+                float v1   = q_ij + AtPA[i * LQI_STATES + j] - Kterm[i * LQI_STATES + j];
+                float v2   = q_ij + AtPA[j * LQI_STATES + i] - Kterm[j * LQI_STATES + i];
+                float sym  = 0.5f * (v1 + v2);
+
+                float diff = fabsf(sym - P[i * LQI_STATES + j]);
+                if (diff > maxDiff) maxDiff = diff;
+                if (fabsf(sym) > maxVal) maxVal = fabsf(sym);
+
+                P[i * LQI_STATES + j] = sym;
+                P[j * LQI_STATES + i] = sym;
+            }
+        }
+        if (maxDiff < 1e-5f * maxVal) break;
+    }
+
+    for (int i = 0; i < LQI_STATES; ++i) K_out[i] = K[i];
 }
 
-// Arduino setup function. Runs in CPU 1
+// ==================== BMI160 I2C1 DRIVER (800 HZ ODR, Bosch BMI160_SensorAPI) ====================
+static int8_t bmiI2cRead(uint8_t devAddr, uint8_t regAddr, uint8_t *data, uint16_t len) {
+    Wire1.beginTransmission(devAddr);
+    Wire1.write(regAddr);
+    if (Wire1.endTransmission(false) != 0) return BMI160_E_COM_FAIL;
+
+    size_t got = Wire1.requestFrom(devAddr, (size_t)len, true);
+    if (got != (size_t)len) return BMI160_E_COM_FAIL;
+
+    for (uint16_t i = 0; i < len; ++i) {
+        data[i] = (uint8_t)Wire1.read();
+    }
+    return BMI160_OK;
+}
+
+static int8_t bmiI2cWrite(uint8_t devAddr, uint8_t regAddr, uint8_t *data, uint16_t len) {
+    Wire1.beginTransmission(devAddr);
+    Wire1.write(regAddr);
+    if (Wire1.write(data, len) != len) return BMI160_E_COM_FAIL;
+    return (Wire1.endTransmission(true) == 0) ? BMI160_OK : BMI160_E_COM_FAIL;
+}
+
+static void bmiDelayMs(uint32_t periodMs) {
+    delay(periodMs);
+}
+
+bool initBMI160() {
+    // Dedicated I2C1 bus at 400 kHz Fast-Mode (isolated from Core 0 INA226 on I2C0)
+    if (!Wire1.begin(PIN_IMU_SDA, PIN_IMU_SCL, 400000)) return false;
+    Wire1.setTimeOut(2); // Keep balance loop bounded if a bus glitch occurs
+    delay(10);
+
+    bmi160Dev.intf     = BMI160_I2C_INTF;
+    bmi160Dev.read     = bmiI2cRead;
+    bmi160Dev.write    = bmiI2cWrite;
+    bmi160Dev.delay_ms = bmiDelayMs;
+
+    // Auto-detect DFRobot Gravity default (0x69) or SDO=GND (0x68)
+    bmi160Dev.id = BMI160_ADDR_PRIMARY;
+    if (bmi160_init(&bmi160Dev) != BMI160_OK) {
+        bmi160Dev.id = BMI160_ADDR_ALT;
+        if (bmi160_init(&bmi160Dev) != BMI160_OK) return false;
+    }
+    Serial.printf("BMI160 I2C1 OK at 0x%02X\n", bmi160Dev.id);
+
+    // 800 Hz ODR: Accel OSR4 ±2g, Gyro OSR2 ±500 dps
+    bmi160Dev.accel_cfg.odr   = BMI160_ACCEL_ODR_800HZ;
+    bmi160Dev.accel_cfg.range = BMI160_ACCEL_RANGE_2G;
+    bmi160Dev.accel_cfg.bw    = BMI160_ACCEL_BW_OSR4_AVG1;
+    bmi160Dev.accel_cfg.power = BMI160_ACCEL_NORMAL_MODE;
+
+    bmi160Dev.gyro_cfg.odr    = BMI160_GYRO_ODR_800HZ;
+    bmi160Dev.gyro_cfg.range  = BMI160_GYRO_RANGE_500_DPS;
+    bmi160Dev.gyro_cfg.bw     = BMI160_GYRO_BW_OSR2_MODE;
+    bmi160Dev.gyro_cfg.power  = BMI160_GYRO_NORMAL_MODE;
+
+    if (bmi160_set_sens_conf(&bmi160Dev) != BMI160_OK) return false;
+
+    struct bmi160_int_settg intCfg   = {};
+    intCfg.int_channel               = BMI160_INT_CHANNEL_1;
+    intCfg.int_type                  = BMI160_ACC_GYRO_DATA_RDY_INT;
+    intCfg.int_pin_settg.output_en   = BMI160_ENABLE;
+    intCfg.int_pin_settg.output_mode = BMI160_DISABLE; // Push-pull
+    intCfg.int_pin_settg.output_type = BMI160_ENABLE;  // Active-high
+    intCfg.int_pin_settg.edge_ctrl   = BMI160_DISABLE; // Level trigger (non-latched DRDY)
+    intCfg.int_pin_settg.input_en    = BMI160_DISABLE;
+    intCfg.int_pin_settg.latch_dur   = BMI160_LATCH_DUR_NONE;
+
+    return (bmi160_set_int_config(&intCfg, &bmi160Dev) == BMI160_OK);
+}
+
+static bool readFilteredIMU(ImuSample &out) {
+    struct bmi160_sensor_data accel = {}, gyro = {};
+    if (bmi160_get_sensor_data(BMI160_ACCEL_SEL | BMI160_GYRO_SEL, &accel, &gyro, &bmi160Dev) != BMI160_OK) {
+        return false;
+    }
+
+    float inGyrP = (float)gyro.y * GYRO_LSB_TO_RADS;
+    float inGyrY = (float)gyro.z * GYRO_LSB_TO_RADS;
+    float inAccX = (float)accel.x;
+    float inAccZ = (float)accel.z;
+
+    dsps_biquad_f32(&inGyrP, &out.gyrP, 1, coefGyr, wGyrP);
+    dsps_biquad_f32(&inGyrY, &out.gyrY, 1, coefGyr, wGyrY);
+    dsps_biquad_f32(&inAccX, &out.accX, 1, coefAcc, wAccX);
+    dsps_biquad_f32(&inAccZ, &out.accZ, 1, coefAcc, wAccZ);
+    return true;
+}
+
+static void calibrateIMU() {
+    // Prime biquad delay lines and estimate stationary gyro biases + initial pitch (~1 s at 800 Hz)
+    constexpr int CAL_SAMPLES = 800;
+    constexpr int PRIME_SKIP  = 100;
+    double sumGyrP = 0.0, sumGyrY = 0.0, sumAccAngle = 0.0;
+    int count = 0;
+
+    for (int i = 0; i < CAL_SAMPLES; ++i) {
+        ImuSample s = {};
+        if (readFilteredIMU(s) && i >= PRIME_SKIP) {
+            sumGyrP     += (double)s.gyrP;
+            sumGyrY     += (double)s.gyrY;
+            // Right-handed BMI160 (+X fwd, +Y left, +Z up): +pitch gives +gyrY and -accX
+            sumAccAngle += atan2(-(double)s.accX, (double)s.accZ) - THETA_OFFSET_RAD;
+            ++count;
+        }
+        delayMicroseconds(1250);
+    }
+
+    if (count > 0) {
+        attKF.bias  = (float)(sumGyrP / count);
+        attKF.angle = (float)(sumAccAngle / count);
+        yawGyroBias = (float)(sumGyrY / count);
+    }
+}
+
+// ==================== HARDWARE PCNT QUADRATURE ====================
+static pcnt_unit_handle_t initPCNTUnit(int pinA, int pinB) {
+    pcnt_unit_handle_t unit = nullptr;
+    pcnt_unit_config_t ucfg = {};
+    ucfg.low_limit  = -30000;
+    ucfg.high_limit =  30000;
+    ESP_ERROR_CHECK(pcnt_new_unit(&ucfg, &unit));
+
+    pcnt_glitch_filter_config_t fcfg = {};
+    fcfg.max_glitch_ns = 1000;
+    ESP_ERROR_CHECK(pcnt_unit_set_glitch_filter(unit, &fcfg));
+
+    pcnt_chan_config_t cfgA = {};
+    cfgA.edge_gpio_num  = pinA;
+    cfgA.level_gpio_num = pinB;
+    pcnt_channel_handle_t chA = nullptr;
+    ESP_ERROR_CHECK(pcnt_new_channel(unit, &cfgA, &chA));
+
+    pcnt_chan_config_t cfgB = {};
+    cfgB.edge_gpio_num  = pinB;
+    cfgB.level_gpio_num = pinA;
+    pcnt_channel_handle_t chB = nullptr;
+    ESP_ERROR_CHECK(pcnt_new_channel(unit, &cfgB, &chB));
+
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(chA, PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE));
+    ESP_ERROR_CHECK(pcnt_channel_set_level_action(chA, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(chB, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE));
+    ESP_ERROR_CHECK(pcnt_channel_set_level_action(chB, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
+
+    // Enable internal pull-ups for open-collector Hall encoder outputs
+    gpio_pullup_en((gpio_num_t)pinA);
+    gpio_pullup_en((gpio_num_t)pinB);
+
+    ESP_ERROR_CHECK(pcnt_unit_enable(unit));
+    ESP_ERROR_CHECK(pcnt_unit_clear_count(unit));
+    ESP_ERROR_CHECK(pcnt_unit_start(unit));
+    return unit;
+}
+
+static void initEncoders() {
+    pcntLeft  = initPCNTUnit(PIN_ENC_L_A, PIN_ENC_L_B);
+    pcntRight = initPCNTUnit(PIN_ENC_R_A, PIN_ENC_R_B);
+}
+
+static void readEncoderDeltas(int &dL, int &dR) {
+    pcnt_unit_get_count(pcntLeft,  &dL);
+    pcnt_unit_clear_count(pcntLeft);
+    pcnt_unit_get_count(pcntRight, &dR);
+    pcnt_unit_clear_count(pcntRight);
+}
+
+// ==================== TB6612FNG ACTUATOR ====================
+static void initMotors() {
+    pinMode(PIN_AIN1, OUTPUT);
+    pinMode(PIN_AIN2, OUTPUT);
+    pinMode(PIN_BIN1, OUTPUT);
+    pinMode(PIN_BIN2, OUTPUT);
+    pinMode(PIN_STBY, OUTPUT);
+    digitalWrite(PIN_STBY, LOW);
+
+    ledcAttach(PIN_PWMA, PWM_FREQ_HZ, PWM_RES_BITS);
+    ledcAttach(PIN_PWMB, PWM_FREQ_HZ, PWM_RES_BITS);
+    ledcWrite(PIN_PWMA, 0);
+    ledcWrite(PIN_PWMB, 0);
+}
+
+static void driveMotor(const MotorChannel &ch, float voltage, float vb) {
+    float v    = voltage * (float)ch.sign;
+    float absV = fabsf(v);
+    float bias = DEADBAND_DUTY * clampf(absV / U_DEADBAND_MIN, 0.0f, 1.0f);
+    float duty = clampf((absV / vb) + bias, 0.0f, 1.0f);
+
+    if (v >= 0.0f) {
+        digitalWrite(ch.in1, HIGH);
+        digitalWrite(ch.in2, LOW);
+    } else {
+        digitalWrite(ch.in1, LOW);
+        digitalWrite(ch.in2, HIGH);
+    }
+    ledcWrite(ch.pwm, (uint32_t)lroundf(duty * (float)PWM_MAX));
+}
+
+static void stopMotors() {
+    digitalWrite(PIN_STBY, LOW);
+    ledcWrite(PIN_PWMA, 0);
+    ledcWrite(PIN_PWMB, 0);
+}
+
+// ==================== 800 HZ IMU / 400 HZ LQI TASK (CORE 1) ====================
+void IRAM_ATTR imuDrdyISR() {
+    BaseType_t hpw = pdFALSE;
+    vTaskNotifyGiveFromISR(ctrlTaskHandle, &hpw);
+    if (hpw) portYIELD_FROM_ISR();
+}
+
+void controlTask(void*) {
+    int64_t totalTicksL = 0, totalTicksR = 0;
+    float vRef = 0.0f, pRef = 0.0f, posInt = 0.0f, yawInt = 0.0f, prevCmdYaw = 0.0f;
+    uint8_t decim = 0;
+    int lowZTicks = 0;
+    int imuFailCount = 0;
+    const float dtCtrl = (float)TS_CTRL;
+    const float maxDv  = MAX_ACCEL_MPS2 * dtCtrl;
+    alignas(16) float err[LQI_STATES] = {0};
+
+    auto disarm = [&](float initPos) {
+        stopMotors();
+        isBalancing = false;
+        totalTicksL = totalTicksR = 0;
+        vRef = pRef = posInt = yawInt = prevCmdYaw = 0.0f;
+        velKF.reset(initPos);
+    };
+
+    while (true) {
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IMU_DRDY_TIMEOUT_MS)) == 0) {
+            // Failsafe: stop motors if IMU DRDY interrupt stops arriving
+            disarm((float)R_WHEEL * attKF.angle);
+            continue;
+        }
+
+        // 1. 800 Hz BMI160 I2C1 burst read + Butterworth biquads
+        ImuSample imu = {};
+        if (!readFilteredIMU(imu)) {
+            if (++imuFailCount >= IMU_MAX_CONSEC_FAILS) {
+                disarm((float)R_WHEEL * attKF.angle);
+            }
+            continue;
+        }
+        imuFailCount = 0;
+
+        // 2. 800 Hz Attitude Kalman update (+X fwd, +Y left, +Z up -> +pitch gives -accX, +gyrY)
+        float accAngle = atan2f(-imu.accX, imu.accZ) - THETA_OFFSET_RAD;
+        float theta    = attKF.update(accAngle, imu.gyrP, DT_IMU);
+        float thetaDot = imu.gyrP - attKF.bias;
+
+        // 3. Decimate 2:1 -> 400 Hz PCNT + Velocity Kalman + LQI
+        decim ^= 1;
+        if (decim) continue;
+
+        int dL = 0, dR = 0;
+        readEncoderDeltas(dL, dR);
+        totalTicksL += (int64_t)dL * LEFT_ENC_SIGN;
+        totalTicksR += (int64_t)dR * RIGHT_ENC_SIGN;
+
+        // Convert relative wheel-encoder travel into world axle position (removes chassis-pitch coupling)
+        float encPos = 0.5f * (float)(totalTicksL + totalTicksR) * METERS_PER_TICK;
+        float pos    = encPos + (float)R_WHEEL * theta;
+        float vel    = velKF.update(pos, dtCtrl);
+
+        portENTER_CRITICAL(&sharedMux);
+        ControlCmd cmd = sharedCmd;
+        portEXIT_CRITICAL(&sharedMux);
+
+        // Disarm on pitch cutoff, low battery, or sustained sideways/upside-down fall (50 ms debounce)
+        if (imu.accZ < 0.35f * ACC_1G_LSB) {
+            ++lowZTicks;
+        } else {
+            lowZTicks = 0;
+        }
+
+        float uBal = 0.0f;
+        if (lowBattFault || fabsf(theta) > TILT_CUTOFF_RAD || lowZTicks >= 20) {
+            disarm((float)R_WHEEL * theta);
+        } else {
+            if (!isBalancing && fabsf(theta) < REENGAGE_TILT_RAD && imu.accZ > 0.80f * ACC_1G_LSB) {
+                digitalWrite(PIN_STBY, HIGH);
+                isBalancing = true;
+                vRef   = 0.0f;
+                pRef   = pos;
+                posInt = 0.0f;
+                yawInt = 0.0f;
+            }
+            if (isBalancing) {
+                vRef += clampf(cmd.vel - vRef, -maxDv, maxDv);
+                pRef += vRef * dtCtrl;
+                if (fabsf(vRef) > 0.005f) {
+                    // Limit setpoint lag only while actively driving; keep pRef anchored when holding spot
+                    pRef = clampf(pRef, pos - MAX_POS_LAG_M, pos + MAX_POS_LAG_M);
+                }
+
+                // Tilt-priority scaling + clamped excess velocity-braking error (full back-EMF preserved)
+                float posWeight = tiltPosWeight(fabsf(theta));
+                float posErr    = clampf(pos - pRef, -MAX_POS_LAG_M, MAX_POS_LAG_M);
+                float velErrRaw = vel - vRef;
+                float velErrFb  = clampf(velErrRaw, -MAX_VEL_FB_MPS, MAX_VEL_FB_MPS);
+                err[0] = posWeight * posErr;
+                err[1] = velErrFb;
+                err[2] = theta;
+                err[3] = thetaDot;
+                err[4] = posWeight * posInt;
+
+                float kx = 0.0f;
+                dsps_dotprod_f32(K_lqi, err, &kx, LQI_STATES);
+                float uEmf = (float)(KT_MOTOR / R_WHEEL) * (vRef + (velErrRaw - velErrFb));
+                uBal = uEmf - kx;
+
+                float vb = safeBatteryVoltage();
+                bool balSaturated = (fabsf(uBal) >= vb);
+                if (!balSaturated || (uBal * posErr < 0.0f)) {
+                    posInt = clampf(posInt + posWeight * posErr * dtCtrl, -MAX_POS_INT_MS, MAX_POS_INT_MS);
+                }
+
+                // Yaw PI + back-EMF feedforward; reset integral when turn ends to lock heading immediately
+                if (fabsf(cmd.yaw) < 1e-4f && fabsf(prevCmdYaw) >= 1e-4f) {
+                    yawInt = 0.0f;
+                }
+                prevCmdYaw = cmd.yaw;
+
+                float yawErr   = cmd.yaw - (imu.gyrY - yawGyroBias);
+                float uYawFf   = (float)(KT_MOTOR * HALF_TRACK / R_WHEEL) * cmd.yaw;
+                float uYawRaw  = uYawFf + KP_YAW_RATE * yawErr + KI_YAW_RATE * yawInt;
+                float yawLimit = fminf(MAX_YAW_VOLTS, fmaxf(0.0f, vb - fabsf(uBal)));
+                float uYaw     = clampf(uYawRaw, -yawLimit, yawLimit);
+
+                bool yawSaturated = (fabsf(uYawRaw) > yawLimit);
+                if (!yawSaturated || (uYawRaw * yawErr < 0.0f)) {
+                    yawInt = clampf(yawInt + yawErr * dtCtrl, -MAX_YAW_INT_RAD, MAX_YAW_INT_RAD);
+                }
+
+                driveMotor(MOTOR_L, uBal - uYaw, vb);
+                driveMotor(MOTOR_R, uBal + uYaw, vb);
+            }
+        }
+
+        portENTER_CRITICAL(&sharedMux);
+        sharedTel = { theta, pos, vel, posInt, uBal };
+        portEXIT_CRITICAL(&sharedMux);
+    }
+}
+
+// ==================== CORE 0 HELPERS ====================
+static void pollGamepad() {
+    ControlCmd cmd = {};
+    if (activeCtl && activeCtl->isConnected() && activeCtl->isGamepad()) {
+        float throttle = applyDeadzone((float)activeCtl->throttle() / 1023.0f, TRIGGER_DEADZONE);
+        float brake    = applyDeadzone((float)activeCtl->brake()    / 1023.0f, TRIGGER_DEADZONE);
+        float steer    = applyDeadzone((float)activeCtl->axisX()    / 512.0f,  STICK_DEADZONE);
+
+        cmd.vel = (throttle - brake) * MAX_SPEED_MPS;
+        cmd.yaw = -steer * MAX_YAW_RADS;
+    }
+
+    portENTER_CRITICAL(&sharedMux);
+    sharedCmd = cmd;
+    portEXIT_CRITICAL(&sharedMux);
+}
+
+static void pollBatteryAndTelemetry() {
+    static int lowBattCount = 0;
+
+    if (inaOk) {
+        float vMeas = 0.0f;
+        if (readValidBatteryVoltage(vMeas)) {
+            vBatt = 0.8f * vBatt + 0.2f * vMeas;
+            if (vBatt < V_BATT_CUTOFF) {
+                if (++lowBattCount >= LOW_BATT_TICKS) lowBattFault = true;
+            } else {
+                lowBattCount = 0;
+            }
+        }
+    }
+
+    portENTER_CRITICAL(&sharedMux);
+    Telemetry tel = sharedTel;
+    portEXIT_CRITICAL(&sharedMux);
+
+    Serial.printf("th:%.2fdeg p:%.3fm v:%.3fm/s z:%.2f u:%.2fV Vb:%.2fV%s\n",
+                  tel.theta * 57.2958f, tel.pos, tel.vel, tel.posInt, tel.u, vBatt,
+                  lowBattFault ? " [LOW BATT]" : "");
+}
+
+// ==================== SETUP & CORE 0 LOOP ====================
 void setup() {
-    Console.printf("Firmware: %s\n", BP32.firmwareVersion());
-    const uint8_t* addr = BP32.localBdAddress();
-    Console.printf("BD Addr: %2X:%2X:%2X:%2X:%2X:%2X\n", addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+    Serial.begin(115200);
+    initMotors();
 
-    // Setup the Bluepad32 callbacks, and the default behavior for scanning or not.
-    // By default, if the "startScanning" parameter is not passed, it will do the "start scanning".
-    // Notice that "Start scanning" will try to auto-connect to devices that are compatible with Bluepad32.
-    // E.g: if a Gamepad, keyboard or mouse are detected, it will try to auto connect to them.
-    bool startScanning = true;
-    BP32.setup(&onConnectedController, &onDisconnectedController, startScanning);
+    inaOk = initINA226();
+    if (inaOk) {
+        delay(25); // Wait one 16x averaged conversion (~17.6 ms)
+        float vInit = 0.0f;
+        if (readValidBatteryVoltage(vInit)) {
+            vBatt = vInit;
+            Serial.printf("INA226 OK, Vbatt = %.2f V\n", vBatt);
+        }
+    } else {
+        Serial.println("INA226 not found (using nominal 11.4 V fallback).");
+    }
 
-    // Notice that scanning can be stopped / started at any time by calling:
-    // BP32.enableNewBluetoothConnections(enabled);
+    dsps_biquad_gen_lpf_f32(coefAcc, ACC_LPF_HZ / FS_IMU, BUTTERWORTH_Q);
+    dsps_biquad_gen_lpf_f32(coefGyr, GYR_LPF_HZ / FS_IMU, BUTTERWORTH_Q);
 
-    // "forgetBluetoothKeys()" should be called when the user performs
-    // a "device factory reset", or similar.
-    // Calling "forgetBluetoothKeys" in setup() just as an example.
-    // Forgetting Bluetooth keys prevents "paired" gamepads to reconnect.
-    // But it might also fix some connection / re-connection issues.
-    BP32.forgetBluetoothKeys();
+    computeLQI_ESPDSP(K_lqi);
+    Serial.printf("esp-dsp LQI K = [%.3f, %.3f, %.3f, %.3f, %.3f]\n",
+                  K_lqi[0], K_lqi[1], K_lqi[2], K_lqi[3], K_lqi[4]);
 
-    // Enables mouse / touchpad support for gamepads that support them.
-    // When enabled, controllers like DualSense and DualShock4 generate two connected devices:
-    // - First one: the gamepad
-    // - Second one, which is a "virtual device", is a mouse.
-    // By default, it is disabled.
+    if (!initBMI160()) {
+        Serial.println("BMI160 init failed.");
+        while (true) delay(500);
+    }
+    calibrateIMU();
+    velKF.reset((float)R_WHEEL * attKF.angle);
+    initEncoders();
+
+    BP32.setup(&onConnectedController, &onDisconnectedController);
     BP32.enableVirtualDevice(false);
 
-    // Enables the BLE Service in Bluepad32.
-    // This service allows clients, like a mobile app, to setup and see the state of Bluepad32.
-    // By default, it is disabled.
-    BP32.enableBLEService(false);
+    xTaskCreatePinnedToCore(controlTask, "ctrl_800_400", 6144, nullptr,
+                            configMAX_PRIORITIES - 1, &ctrlTaskHandle, 1);
+
+    pinMode(PIN_IMU_INT1, INPUT);
+    attachInterrupt(digitalPinToInterrupt(PIN_IMU_INT1), imuDrdyISR, RISING);
 }
 
-// Arduino loop function. Runs in CPU 1.
 void loop() {
-    // This call fetches all the controllers' data.
-    // Call this function in your main loop.
-    bool dataUpdated = BP32.update();
-    if (dataUpdated)
-        processControllers();
+    static uint8_t tickDiv = 0;
 
-    // The main loop must have some kind of "yield to lower priority task" event.
-    // Otherwise, the watchdog will get triggered.
-    // If your main loop doesn't have one, just add a simple `vTaskDelay(1)`.
-    // Detailed info here:
-    // https://stackoverflow.com/questions/66278271/task-watchdog-got-triggered-the-tasks-did-not-reset-the-watchdog-in-time
+    BP32.update();
+    pollGamepad();
 
-    //     vTaskDelay(1);
-    delay(150);
+    if (++tickDiv >= 5) { // 20 Hz INA226 polling + telemetry
+        tickDiv = 0;
+        pollBatteryAndTelemetry();
+    }
+    delay(10);
 }
