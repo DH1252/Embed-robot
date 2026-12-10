@@ -2,7 +2,7 @@
   <!--
     Two-wheeled self-balancing robot MJCF modeled from self_balancing_assm.stl
     Reference dimensions: 149.074 mm (W) x 97.223 mm (D) x 132.774 mm (H)
-    Wheels: 82 mm diameter (R_WHEEL = 0.041 m), 28 mm wide
+    Wheels: 65 mm diameter (R_WHEEL = 0.0325 m), 26 mm wide
     Coordinate convention (matches main/sketch.cpp):
       +X = forward, +Y = left (wheel axle axis), +Z = up
       Positive pitch (+theta around +Y) tilts top forward (+X)
@@ -50,8 +50,8 @@
     <!-- Origin marker on floor (shows exact starting position & heading) -->
     <site name="origin_marker" pos="0 0 0.001" size="0.02 0.02 0.001" type="box" rgba="0.2 0.85 0.4 0.55"/>
 
-    <!-- Main robot body: frame origin is at wheel axle centerline (z = R_WHEEL = 0.041 m) -->
-    <body name="chassis" pos="0 0 0.041">
+    <!-- Main robot body: frame origin is at wheel axle centerline (z = R_WHEEL = 0.0325 m) -->
+    <body name="chassis" pos="0 0 0.0325">
       <freejoint name="root_free"/>
 
       <!-- ===== 3D-PRINTED CHASSIS (149.1 W x 97.2 D x 132.8 H mm, ~0.120 kg PLA) ===== -->
@@ -100,22 +100,22 @@
       <geom name="bmi160_pcb" type="box" pos="0 0.018 0.0630" size="0.009 0.007 0.0015"
             mass="0.010" material="pcb_purple"/>
 
-      <!-- Upper bay: 3S 18650 battery holder + cells -->
-      <geom name="batt_holder" type="box" pos="0 0 0.0840" size="0.038 0.030 0.011"
-            mass="0.025" material="dark_mat"/>
-      <geom name="batt_cell_1" type="cylinder" pos="0 0.019 0.0860" euler="0 1.5707963 0"
+      <!-- Top deck: 3S 18650 battery holder + cells mounted on top (z = +118.8 to +140.8 mm) -->
+      <geom name="batt_holder" type="box" pos="0 0 0.1298" size="0.030 0.038 0.011"
+            mass="0.035" material="dark_mat"/>
+      <geom name="batt_cell_1" type="cylinder" pos="0.019 0 0.1318" euler="1.5707963 0 0"
             size="0.009 0.0325" mass="0.050" material="cell_green"/>
-      <geom name="batt_cell_2" type="cylinder" pos="0 0.000 0.0860" euler="0 1.5707963 0"
+      <geom name="batt_cell_2" type="cylinder" pos="0.000 0 0.1318" euler="1.5707963 0 0"
             size="0.009 0.0325" mass="0.050" material="cell_green"/>
-      <geom name="batt_cell_3" type="cylinder" pos="0 -0.019 0.0860" euler="0 1.5707963 0"
+      <geom name="batt_cell_3" type="cylinder" pos="-0.019 0 0.1318" euler="1.5707963 0 0"
             size="0.009 0.0325" mass="0.050" material="cell_green"/>
 
-      <!-- Top face: OLED module + status/switch hardware -->
-      <geom name="oled_module" type="box" pos="0 0 0.1205" size="0.014 0.014 0.002"
-            mass="0.015" material="oled_blue"/>
+      <!-- Top deck front edge: 0.96" OLED module -->
+      <geom name="oled_module" type="box" pos="0.039 0 0.1208" size="0.008 0.014 0.002"
+            mass="0.005" material="oled_blue"/>
 
-      <!-- Optional top payload (invisible & massless by default; enabled via simulate.py CLI) -->
-      <body name="payload" pos="0 0 0.130">
+      <!-- Optional top payload (above 3S battery pack; invisible & massless by default) -->
+      <body name="payload" pos="0 0 0.152">
         <geom name="payload_geom" type="box" size="0.022 0.022 0.011"
               mass="1e-6" rgba="0.92 0.48 0.12 0.0" contype="0" conaffinity="0"/>
       </body>
@@ -123,24 +123,24 @@
       <!-- BMI160 IMU sensor site on middle shelf -->
       <site name="imu_site" pos="0 0.018 0.0630" size="0.003" rgba="0.9 0.2 0.9 0.8"/>
 
-      <!-- ===== 82 mm WHEELS (R_WHEEL = 0.041 m, 28 mm wide, 0.040 kg each) ===== -->
-      <body name="wheel_left" pos="0 0.091 0">
+      <!-- ===== 65 mm WHEELS (R_WHEEL = 0.0325 m, 26 mm wide, 0.035 kg each) ===== -->
+      <body name="wheel_left" pos="0 0.090 0">
         <joint name="wheel_l_joint" type="hinge" axis="0 1 0" damping="1e-4" armature="5e-5"/>
-        <geom name="tire_l" type="cylinder" euler="1.5707963 0 0" size="0.041 0.014"
-              mass="0.040" material="tire_mat"/>
-        <geom name="rim_l" type="cylinder" euler="1.5707963 0 0" size="0.026 0.0145"
+        <geom name="tire_l" type="cylinder" euler="1.5707963 0 0" size="0.0325 0.013"
+              mass="0.035" material="tire_mat"/>
+        <geom name="rim_l" type="cylinder" euler="1.5707963 0 0" size="0.021 0.0135"
               mass="0" contype="0" conaffinity="0" material="rim_mat"/>
-        <geom name="spoke_l" type="box" pos="0.015 0.0146 0" size="0.018 0.0008 0.003"
+        <geom name="spoke_l" type="box" pos="0.012 0.0136 0" size="0.014 0.0008 0.0025"
               mass="0" contype="0" conaffinity="0" material="spoke_mat"/>
       </body>
 
-      <body name="wheel_right" pos="0 -0.091 0">
+      <body name="wheel_right" pos="0 -0.090 0">
         <joint name="wheel_r_joint" type="hinge" axis="0 1 0" damping="1e-4" armature="5e-5"/>
-        <geom name="tire_r" type="cylinder" euler="1.5707963 0 0" size="0.041 0.014"
-              mass="0.040" material="tire_mat"/>
-        <geom name="rim_r" type="cylinder" euler="1.5707963 0 0" size="0.026 0.0145"
+        <geom name="tire_r" type="cylinder" euler="1.5707963 0 0" size="0.0325 0.013"
+              mass="0.035" material="tire_mat"/>
+        <geom name="rim_r" type="cylinder" euler="1.5707963 0 0" size="0.021 0.0135"
               mass="0" contype="0" conaffinity="0" material="rim_mat"/>
-        <geom name="spoke_r" type="box" pos="0.015 -0.0146 0" size="0.018 0.0008 0.003"
+        <geom name="spoke_r" type="box" pos="0.012 -0.0136 0" size="0.014 0.0008 0.0025"
               mass="0" contype="0" conaffinity="0" material="spoke_mat"/>
       </body>
     </body>

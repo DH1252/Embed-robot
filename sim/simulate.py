@@ -2,7 +2,7 @@
 
 Ports the exact 800 Hz IMU / 400 Hz 5-state LQI + Yaw PI + tilt-priority
 controller from main/sketch.cpp and runs it on a CAD-faithful MuJoCo model
-(149.1 x 97.2 x 132.8 mm chassis, 82 mm wheels).
+(149.1 x 97.2 x 132.8 mm chassis, 65 x 26 mm wheels, top-mounted 3S 18650 pack).
 
 Examples:
     # Interactive 3D viewer (Arrows/Numpad drive, Space stop, 7/F8 shove, 8/F9 payload, 9/Home reset)
@@ -34,11 +34,11 @@ DT_IMU = 1.0 / FS_IMU
 TS_CTRL = 0.0025  # 400 Hz (2:1 decimation)
 
 M_BODY_FW = 0.55
-M_WHEEL_FW = 0.04
-R_WHEEL = 0.041  # 82 mm diameter
-HALF_TRACK_M = 0.091  # Half wheel-to-wheel track (182 mm track)
-L_COM_FW = 0.050
-I_BODY_FW = 0.0012
+M_WHEEL_FW = 0.035
+R_WHEEL = 0.0325  # 65 mm diameter, 26 mm width
+HALF_TRACK_M = 0.090  # Half wheel-to-wheel track (180 mm track)
+L_COM_FW = 0.064  # Top-mounted 3S 18650 battery pack
+I_BODY_FW = 0.0020
 I_ROTOR_REFL = 5.0e-5  # Reflected 1:46.8 motor rotor inertia per wheel (matches XML armature)
 R_MOTOR = 24.0   # Effective resistance incl. 1:46.8 gearbox efficiency (4.4 kg*cm @ 12V)
 R_MOTOR_ARM = 6.7  # Electrical armature resistance (12 V / 1.8 A stall) for battery current draw
@@ -57,13 +57,21 @@ REENGAGE_TILT_RAD = 0.15
 TILT_PRIO_START_RAD = 0.14
 TILT_PRIO_FULL_RAD = 0.38
 
-MAX_SPEED_MPS = 0.30
-MAX_ACCEL_MPS2 = 0.60
+MAX_SPEED_MPS = 0.25
+MAX_ACCEL_MPS2 = 0.50
 MAX_POS_LAG_M = 0.15
-MAX_VEL_FB_MPS = 0.25
+MAX_VEL_FB_MPS = 0.20
 MAX_POS_INT_MS = 3.5
 
-MAX_YAW_RADS = 1.80
+ATT_KF_R_BASE = 0.35
+ATT_KF_R_DYN = 25.0       # Inflate accel variance during linear accel / shove impacts
+A_AXLE_MAX_MPS2 = 12.0    # Clamp encoder-derived axle acceleration before gravity compensation
+POS_INT_VEL_GATE_MPS = 0.025  # Integrate CoM/slope trim only near rest (not during driving/shoves)
+STOP_SETTLE_VEL_MPS = 0.025
+STOP_SHOVE_DV_MPS = 0.03
+STOP_SETTLE_MAX_TICKS = 120   # Max 0.30 s braking settle window before anchoring p_ref
+
+MAX_YAW_RADS = 1.50
 KP_YAW_RATE = 1.80
 KI_YAW_RATE = 4.50
 MAX_YAW_VOLTS = 3.50
@@ -74,12 +82,12 @@ R_BATT_INT = 0.20  # 3S 18650 pack internal resistance (Ohm) for realistic volta
 DEADBAND_DUTY = 0.035
 U_DEADBAND_MIN = 0.30
 
-# Tuning presets: (Q_diag[5], R_weight) for 130 RPM motors
+# Tuning presets: (Q_diag[5], R_weight) for 130 RPM + 65 mm wheels + top 3S battery
 PRESETS: Dict[str, Tuple[Tuple[float, float, float, float, float], float]] = {
     # Tight, calm station-keeping (crisp return-to-spot after shoves & payload trim)
-    "standstill": ((50.0, 15.0, 220.0, 2.0, 15.0), 5.0),
+    "standstill": ((120.0, 15.0, 220.0, 2.0, 40.0), 5.0),
     # Snappier general-purpose driving
-    "balanced": ((15.0, 8.0, 200.0, 2.0, 6.0), 4.0),
+    "balanced": ((35.0, 10.0, 200.0, 2.0, 15.0), 4.0),
 }
 
 
@@ -135,8 +143,8 @@ class AttitudeKalman:
 
     def __init__(self) -> None:
         self.Q_angle = 2e-5
-        self.Q_bias = 1e-6
-        self.R_measure = 0.35
+        self.Q_bias = 1e-7
+        self.R_measure = ATT_KF_R_BASE
         self.reset()
 
     def reset(self, angle: float = 0.0, bias: float = 0.0) -> None:
@@ -145,16 +153,16 @@ class AttitudeKalman:
         self.P00 = 1e-4
         self.P01 = 0.0
         self.P10 = 0.0
-        self.P11 = 1e-5
+        self.P11 = 1e-6
 
-    def update(self, accel_angle: float, gyro_rate: float, dt: float) -> float:
+    def update(self, accel_angle: float, gyro_rate: float, dt: float, r_meas: float | None = None) -> float:
         self.angle += dt * (gyro_rate - self.bias)
         p00 = self.P00 + dt * (dt * self.P11 - self.P01 - self.P10 + self.Q_angle)
         p01 = self.P01 - dt * self.P11
         p10 = self.P10 - dt * self.P11
         p11 = self.P11 + self.Q_bias * dt
 
-        s = p00 + self.R_measure
+        s = p00 + (self.R_measure if r_meas is None else r_meas)
         k0 = p00 / s
         k1 = p10 / s
         y = accel_angle - self.angle
@@ -415,6 +423,11 @@ class FirmwareController:
         self.pos_int = 0.0
         self.yaw_int = 0.0
         self.prev_cmd_yaw = 0.0
+        self.was_driving = False
+        self.settle_ticks = 0
+        self.settle_peak_v = 0.0
+        self.prev_vel = 0.0
+        self.a_axle = 0.0
         self.prev_ticks_l = 0
         self.prev_ticks_r = 0
         self.total_ticks_l = 0
@@ -451,9 +464,21 @@ class FirmwareController:
         acc_x = self.lpf_acc_x.step(in_acc_x)
         acc_z = self.lpf_acc_z.step(in_acc_z)
 
+        # Subtract encoder-derived axle acceleration from proper gravity and inflate R during accel/impacts
+        if self.is_balancing:
+            a_use = clamp(self.a_axle, -A_AXLE_MAX_MPS2, A_AXLE_MAX_MPS2)
+            ax_grav = acc_x - a_use * math.cos(self.last_theta)
+            az_grav = acc_z - a_use * math.sin(self.last_theta)
+            acc_mag_err = abs(math.hypot(acc_x, acc_z) - GRAVITY)
+            r_meas = ATT_KF_R_BASE + ATT_KF_R_DYN * (a_use * a_use + acc_mag_err * acc_mag_err)
+        else:
+            ax_grav = acc_x
+            az_grav = acc_z
+            r_meas = ATT_KF_R_BASE
+
         # Right-handed +Y pitch tilts body +X downward, so proper gravity projects onto -X
-        acc_angle = math.atan2(-acc_x, acc_z)
-        theta = self.att_kf.update(acc_angle, gyr_p, DT_IMU)
+        acc_angle = math.atan2(-ax_grav, az_grav)
+        theta = self.att_kf.update(acc_angle, gyr_p, DT_IMU, r_meas)
         theta_dot = gyr_p - self.att_kf.bias
         self.last_theta = theta
 
@@ -462,7 +487,7 @@ class FirmwareController:
         if self.decim:
             return self.u_l, self.u_r
 
-        # Quantize wheel angles to exact 4x quadrature CPR (937 ticks/rev)
+        # Quantize wheel angles to exact 4x quadrature CPR (2059.2 ticks/rev)
         ticks_l = int(round(enc_l_rad * CPR_WHEEL / (2.0 * math.pi)))
         ticks_r = int(round(enc_r_rad * CPR_WHEEL / (2.0 * math.pi)))
         d_l = ticks_l - self.prev_ticks_l
@@ -476,6 +501,8 @@ class FirmwareController:
         enc_pos = 0.5 * (self.total_ticks_l + self.total_ticks_r) * METERS_PER_TICK
         pos = enc_pos + R_WHEEL * theta
         vel = self.vel_kf.update(pos, TS_CTRL)
+        self.a_axle = 0.95 * self.a_axle + 0.05 * ((vel - self.prev_vel) / TS_CTRL)
+        self.prev_vel = vel
 
         # Disarm on pitch cutoff OR sustained sideways/upside-down fall (50 ms debounce on acc_z)
         if acc_z < 0.35 * GRAVITY:
@@ -489,6 +516,11 @@ class FirmwareController:
             self.total_ticks_r = 0
             self.v_ref = self.p_ref = self.pos_int = self.yaw_int = 0.0
             self.prev_cmd_yaw = 0.0
+            self.was_driving = False
+            self.settle_ticks = 0
+            self.settle_peak_v = 0.0
+            self.a_axle = 0.0
+            self.prev_vel = 0.0
             self.vel_kf.reset(init_pos=R_WHEEL * theta)
             self.u_l = self.u_r = self.last_u_bal = self.last_u_yaw = 0.0
             return 0.0, 0.0
@@ -499,15 +531,38 @@ class FirmwareController:
             self.p_ref = pos
             self.pos_int = 0.0
             self.yaw_int = 0.0
+            self.was_driving = False
+            self.settle_ticks = 0
+            self.settle_peak_v = 0.0
+            self.a_axle = 0.0
+            self.prev_vel = vel
 
         if self.is_balancing:
             max_dv = MAX_ACCEL_MPS2 * TS_CTRL
             self.v_ref += clamp(cmd_vel - self.v_ref, -max_dv, max_dv)
-            self.p_ref += self.v_ref * TS_CTRL
-            if abs(self.v_ref) > 0.005:
-                # Limit setpoint lag only while actively driving; keep p_ref anchored when holding spot
-                self.p_ref = clamp(self.p_ref, pos - MAX_POS_LAG_M, pos + MAX_POS_LAG_M)
 
+            if abs(self.v_ref) > 0.005:
+                # Pure velocity-tracking while driving (zero position-lag fight, zero pos_int windup)
+                self.was_driving = True
+                self.settle_ticks = 0
+                self.settle_peak_v = abs(vel)
+                self.p_ref = pos
+            elif self.was_driving:
+                # Track pos while decelerating to halt; anchor immediately if settled or shoved mid-stop
+                self.settle_ticks += 1
+                abs_v = abs(vel)
+                if (
+                    abs_v < STOP_SETTLE_VEL_MPS
+                    or abs_v > self.settle_peak_v + STOP_SHOVE_DV_MPS
+                    or self.settle_ticks >= STOP_SETTLE_MAX_TICKS
+                ):
+                    self.was_driving = False
+                else:
+                    self.p_ref = pos
+                    if abs_v < self.settle_peak_v:
+                        self.settle_peak_v = abs_v
+
+            holding_spot = not self.was_driving
             pos_weight = tilt_pos_weight(abs(theta))
             pos_err = clamp(pos - self.p_ref, -MAX_POS_LAG_M, MAX_POS_LAG_M)
             vel_err_raw = vel - self.v_ref
@@ -520,8 +575,9 @@ class FirmwareController:
             u_emf = (KT_MOTOR / R_WHEEL) * (self.v_ref + (vel_err_raw - vel_err_fb))
             u_bal = u_emf - float(np.dot(self.k_lqi, err))
 
+            # Integrate CoM/slope trim only while holding spot near rest (never during driving or shoves)
             bal_sat = abs(u_bal) >= V_BATT
-            if not bal_sat or (u_bal * pos_err < 0.0):
+            if holding_spot and abs(vel) < POS_INT_VEL_GATE_MPS and (not bal_sat or (u_bal * pos_err < 0.0)):
                 self.pos_int = clamp(self.pos_int + pos_weight * pos_err * TS_CTRL, -MAX_POS_INT_MS, MAX_POS_INT_MS)
 
             # Reset yaw integral when turning stops so heading locks immediately with no coasting tail
@@ -756,16 +812,16 @@ def run_interactive(args: argparse.Namespace) -> None:
     # MuJoCo binds A-Z, 0-5, and F1-F7 to vis/rendering toggles; use arrows, numpad, 7-9, F8-F10, Space/Home
     def key_callback(keycode: int) -> None:
         if keycode in (glfw.KEY_UP, glfw.KEY_KP_8):
-            state["cmd_vel"] = clamp(state["cmd_vel"] + 0.10, -MAX_SPEED_MPS, MAX_SPEED_MPS)
+            state["cmd_vel"] = clamp(state["cmd_vel"] + 0.05, -MAX_SPEED_MPS, MAX_SPEED_MPS)
             print(f"cmd: vel={state['cmd_vel']:+.2f} m/s, yaw={state['cmd_yaw']:+.2f} rad/s")
         elif keycode in (glfw.KEY_DOWN, glfw.KEY_KP_2):
-            state["cmd_vel"] = clamp(state["cmd_vel"] - 0.10, -MAX_SPEED_MPS, MAX_SPEED_MPS)
+            state["cmd_vel"] = clamp(state["cmd_vel"] - 0.05, -MAX_SPEED_MPS, MAX_SPEED_MPS)
             print(f"cmd: vel={state['cmd_vel']:+.2f} m/s, yaw={state['cmd_yaw']:+.2f} rad/s")
         elif keycode in (glfw.KEY_LEFT, glfw.KEY_KP_4):
-            state["cmd_yaw"] = clamp(state["cmd_yaw"] + 0.6, -MAX_YAW_RADS, MAX_YAW_RADS)
+            state["cmd_yaw"] = clamp(state["cmd_yaw"] + 0.5, -MAX_YAW_RADS, MAX_YAW_RADS)
             print(f"cmd: vel={state['cmd_vel']:+.2f} m/s, yaw={state['cmd_yaw']:+.2f} rad/s")
         elif keycode in (glfw.KEY_RIGHT, glfw.KEY_KP_6):
-            state["cmd_yaw"] = clamp(state["cmd_yaw"] - 0.6, -MAX_YAW_RADS, MAX_YAW_RADS)
+            state["cmd_yaw"] = clamp(state["cmd_yaw"] - 0.5, -MAX_YAW_RADS, MAX_YAW_RADS)
             print(f"cmd: vel={state['cmd_vel']:+.2f} m/s, yaw={state['cmd_yaw']:+.2f} rad/s")
         elif keycode in (glfw.KEY_SPACE, glfw.KEY_ENTER, glfw.KEY_KP_5):
             state["cmd_vel"] = 0.0
@@ -785,8 +841,8 @@ def run_interactive(args: argparse.Namespace) -> None:
 
     print(
         "Interactive controls (MuJoCo conflict-free):\n"
-        "  [Up/Down] or [Numpad 8/2]     Speed +/- 0.10 m/s (max +/- 0.30 m/s)\n"
-        "  [Left/Right] or [Numpad 4/6]  Yaw +/- 0.6 rad/s\n"
+        "  [Up/Down] or [Numpad 8/2]     Speed +/- 0.05 m/s (max +/- 0.25 m/s)\n"
+        "  [Left/Right] or [Numpad 4/6]  Yaw +/- 0.5 rad/s (max +/- 1.5 rad/s)\n"
         "  [Space/Enter/Numpad 5]        Stop (vel=0, yaw=0)\n"
         "  [7] or [F8]                   Forward shove\n"
         "  [8] or [F9]                   Toggle 150 g off-center payload (+20 mm fwd)\n"
@@ -827,10 +883,10 @@ def run_interactive(args: argparse.Namespace) -> None:
                     if state["shove_steps"] > 0:
                         state["shove_steps"] -= 1
                         state["shove_active"] = True
-                        # Apply body-frame forward shove (3.0 N + 0.21 N*m for 50 ms = ~95% of 130 RPM top speed)
+                        # Apply body-frame forward shove (2.0 N + 0.14 N*m for 50 ms = ~82% of 130 RPM / 65 mm top speed)
                         rot = data.xmat[chassis_id].reshape(3, 3)
-                        data.xfrc_applied[chassis_id, 0:3] = rot @ np.array([3.0, 0.0, 0.0])
-                        data.xfrc_applied[chassis_id, 3:6] = rot @ np.array([0.0, 0.21, 0.0])
+                        data.xfrc_applied[chassis_id, 0:3] = rot @ np.array([2.0, 0.0, 0.0])
+                        data.xfrc_applied[chassis_id, 3:6] = rot @ np.array([0.0, 0.14, 0.0])
                     elif state["shove_active"]:
                         # Clear only once after scripted shove ends, preserving MuJoCo mouse Ctrl+Right-Drag
                         state["shove_active"] = False

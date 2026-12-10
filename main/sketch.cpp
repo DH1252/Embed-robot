@@ -43,11 +43,11 @@ constexpr uint32_t IMU_DRDY_TIMEOUT_MS = 50;   // Failsafe motor cutoff if IMU s
 constexpr int      IMU_MAX_CONSEC_FAILS = 10;  // Failsafe cutoff after 10 bad I2C reads (~12.5 ms)
 
 constexpr double M_BODY      = 0.55;           // Body mass excl. wheels (kg)
-constexpr double M_WHEEL     = 0.04;           // Single wheel + hub mass (kg)
-constexpr double R_WHEEL     = 0.041;          // Wheel radius (m) -> 82 mm
-constexpr double HALF_TRACK  = 0.091;          // Half wheel-to-wheel track (m) -> 182 mm track
-constexpr double L_COM       = 0.050;          // Axle-to-CoM height (m) from 149x97x133 mm CAD
-constexpr double I_BODY      = 0.0012;         // Body pitch inertia at CoM (kg*m^2) from CAD
+constexpr double M_WHEEL     = 0.035;          // Single 65x26 mm wheel + hub mass (kg)
+constexpr double R_WHEEL     = 0.0325;         // Wheel radius (m) -> 65 mm diameter
+constexpr double HALF_TRACK  = 0.090;          // Half wheel-to-wheel track (m) -> 180 mm track
+constexpr double L_COM       = 0.064;          // Axle-to-CoM height (m) with top-mounted 3S 18650 pack
+constexpr double I_BODY      = 0.0020;         // Body pitch inertia at CoM (kg*m^2) with top 3S pack
 constexpr double I_ROTOR_REFL = 5.0e-5;        // Reflected 1:46.8 motor rotor inertia per wheel (kg*m^2)
 constexpr double I_WHEEL     = 0.5 * M_WHEEL * R_WHEEL * R_WHEEL + I_ROTOR_REFL;
 constexpr double R_MOTOR     = 24.0;           // Effective resistance incl. 1:46.8 gearbox efficiency (4.4 kg*cm @ 12V)
@@ -77,13 +77,13 @@ constexpr MotorChannel MOTOR_R = { PIN_BIN1, PIN_BIN2, PIN_PWMB, -1 };
 
 constexpr int   LQI_STATES         = 5;        // [pos, vel, theta, thetaDot, int_pos]
 #if TUNING_PRESET_STANDSTILL
-constexpr float Q_DIAG[LQI_STATES] = { 50.0f, 15.0f, 220.0f, 2.0f, 15.0f };
+constexpr float Q_DIAG[LQI_STATES] = { 120.0f, 15.0f, 220.0f, 2.0f, 40.0f };
 constexpr float R_WEIGHT           = 5.0f;
 #else
-constexpr float Q_DIAG[LQI_STATES] = { 15.0f, 8.0f, 200.0f, 2.0f, 6.0f };
+constexpr float Q_DIAG[LQI_STATES] = { 35.0f, 10.0f, 200.0f, 2.0f, 15.0f };
 constexpr float R_WEIGHT           = 4.0f;
 #endif
-constexpr float MAX_POS_INT_MS     = 3.5f;     // Anti-windup clamp (m*s, ~9.5 deg CoM trim @ 130 RPM)
+constexpr float MAX_POS_INT_MS     = 3.5f;     // Anti-windup clamp (m*s, ~11 deg CoM trim @ 130 RPM / 65 mm)
 
 constexpr float ACC_LPF_HZ         = 45.0f;
 constexpr float GYR_LPF_HZ         = 80.0f;
@@ -105,13 +105,22 @@ constexpr float V_BATT_VALID_MIN   = 6.0f;
 constexpr float V_BATT_VALID_MAX   = 14.0f;
 constexpr int   LOW_BATT_TICKS     = 30;       // 30 * 50 ms = 1.5 s debounce
 
-// Gamepad & yaw PI limits (130 RPM no-load top speed ~0.53 m/s @ 11.4 V -> cap cmd at 0.30 m/s for headroom)
-constexpr float MAX_SPEED_MPS      = 0.30f;
-constexpr float MAX_ACCEL_MPS2     = 0.60f;
+// Gamepad & yaw PI limits (130 RPM + 65 mm wheels -> 0.42 m/s no-load @ 11.4 V; cap at 0.25 m/s)
+constexpr float MAX_SPEED_MPS      = 0.25f;
+constexpr float MAX_ACCEL_MPS2     = 0.50f;
 constexpr float MAX_POS_LAG_M      = 0.15f;
-constexpr float MAX_VEL_FB_MPS     = 0.25f;    // Cap excess velocity-braking error to prevent shove backflip
+constexpr float MAX_VEL_FB_MPS     = 0.20f;    // Cap excess velocity-braking error to prevent shove backflip
 constexpr float ACC_1G_LSB         = 16384.0f; // BMI160 ±2g scale (LSB/g) for upright accZ check
-constexpr float MAX_YAW_RADS       = 1.80f;    // Matches 130 RPM MAX_YAW_VOLTS = 3.50 V linearly
+constexpr float ACC_MPS2_TO_LSB    = ACC_1G_LSB / (float)GRAVITY;
+constexpr float ACC_LSB_TO_MPS2    = (float)GRAVITY / ACC_1G_LSB;
+constexpr float ATT_KF_R_BASE      = 0.35f;    // Nominal pitch-accel variance
+constexpr float ATT_KF_R_DYN       = 25.0f;    // Dynamic variance gain during linear accel / shove impacts
+constexpr float A_AXLE_MAX_MPS2    = 12.0f;    // Clamp encoder-derived axle acceleration before gravity compensation
+constexpr float POS_INT_VEL_GATE_MPS = 0.025f; // Integrate CoM/slope trim only near rest (not during driving/shoves)
+constexpr float STOP_SETTLE_VEL_MPS  = 0.025f;
+constexpr float STOP_SHOVE_DV_MPS    = 0.03f;
+constexpr int   STOP_SETTLE_MAX_TICKS = 120;   // Max 0.30 s braking settle window before anchoring pRef
+constexpr float MAX_YAW_RADS       = 1.50f;    // Matches 130 RPM + 65 mm wheel MAX_YAW_VOLTS = 3.50 V linearly
 constexpr float KP_YAW_RATE        = 1.80f;
 constexpr float KI_YAW_RATE        = 4.50f;
 constexpr float MAX_YAW_VOLTS      = 3.50f;
@@ -169,17 +178,17 @@ struct Telemetry {
 // ==================== INLINE 2x2 FPU KALMAN FILTERS ====================
 struct AttitudeKalman {
     float angle = 0.0f, bias = 0.0f;
-    float P00 = 1e-4f, P01 = 0.0f, P10 = 0.0f, P11 = 1e-5f;
-    float Q_angle = 2e-5f, Q_bias = 1e-6f, R_measure = 0.35f;
+    float P00 = 1e-4f, P01 = 0.0f, P10 = 0.0f, P11 = 1e-6f;
+    float Q_angle = 2e-5f, Q_bias = 1e-7f, R_measure = ATT_KF_R_BASE;
 
-    float update(float accelAngle, float gyroRate, float dt) {
+    float update(float accelAngle, float gyroRate, float dt, float rMeas = ATT_KF_R_BASE) {
         angle += dt * (gyroRate - bias);
         float p00 = P00 + dt * (dt * P11 - P01 - P10 + Q_angle);
         float p01 = P01 - dt * P11;
         float p10 = P10 - dt * P11;
         float p11 = P11 + Q_bias * dt;
 
-        float S  = p00 + R_measure;
+        float S  = p00 + rMeas;
         float K0 = p00 / S;
         float K1 = p10 / S;
         float y  = accelAngle - angle;
@@ -627,6 +636,9 @@ void IRAM_ATTR imuDrdyISR() {
 void controlTask(void*) {
     int64_t totalTicksL = 0, totalTicksR = 0;
     float vRef = 0.0f, pRef = 0.0f, posInt = 0.0f, yawInt = 0.0f, prevCmdYaw = 0.0f;
+    float prevVel = 0.0f, aAxle = 0.0f, settlePeakV = 0.0f;
+    bool wasDriving = false;
+    int settleTicks = 0;
     uint8_t decim = 0;
     int lowZTicks = 0;
     int imuFailCount = 0;
@@ -639,6 +651,9 @@ void controlTask(void*) {
         isBalancing = false;
         totalTicksL = totalTicksR = 0;
         vRef = pRef = posInt = yawInt = prevCmdYaw = 0.0f;
+        prevVel = aAxle = settlePeakV = 0.0f;
+        wasDriving = false;
+        settleTicks = 0;
         velKF.reset(initPos);
     };
 
@@ -660,8 +675,20 @@ void controlTask(void*) {
         imuFailCount = 0;
 
         // 2. 800 Hz Attitude Kalman update (+X fwd, +Y left, +Z up -> +pitch gives -accX, +gyrY)
-        float accAngle = atan2f(-imu.accX, imu.accZ) - THETA_OFFSET_RAD;
-        float theta    = attKF.update(accAngle, imu.gyrP, DT_IMU);
+        // Subtract encoder-derived axle acceleration from proper gravity and inflate R during accel/impacts
+        float axGrav = imu.accX;
+        float azGrav = imu.accZ;
+        float rMeas  = ATT_KF_R_BASE;
+        if (isBalancing) {
+            float aUse   = clampf(aAxle, -A_AXLE_MAX_MPS2, A_AXLE_MAX_MPS2);
+            float aLsb   = aUse * ACC_MPS2_TO_LSB;
+            axGrav      -= aLsb * cosf(attKF.angle);
+            azGrav      -= aLsb * sinf(attKF.angle);
+            float accMagErr = fabsf(hypotf(imu.accX, imu.accZ) * ACC_LSB_TO_MPS2 - (float)GRAVITY);
+            rMeas = ATT_KF_R_BASE + ATT_KF_R_DYN * (aUse * aUse + accMagErr * accMagErr);
+        }
+        float accAngle = atan2f(-axGrav, azGrav) - THETA_OFFSET_RAD;
+        float theta    = attKF.update(accAngle, imu.gyrP, DT_IMU, rMeas);
         float thetaDot = imu.gyrP - attKF.bias;
 
         // 3. Decimate 2:1 -> 400 Hz PCNT + Velocity Kalman + LQI
@@ -677,6 +704,8 @@ void controlTask(void*) {
         float encPos = 0.5f * (float)(totalTicksL + totalTicksR) * METERS_PER_TICK;
         float pos    = encPos + (float)R_WHEEL * theta;
         float vel    = velKF.update(pos, dtCtrl);
+        aAxle        = 0.95f * aAxle + 0.05f * ((vel - prevVel) / dtCtrl);
+        prevVel      = vel;
 
         portENTER_CRITICAL(&sharedMux);
         ControlCmd cmd = sharedCmd;
@@ -700,20 +729,40 @@ void controlTask(void*) {
                 pRef   = pos;
                 posInt = 0.0f;
                 yawInt = 0.0f;
+                wasDriving  = false;
+                settleTicks = 0;
+                settlePeakV = 0.0f;
+                aAxle       = 0.0f;
+                prevVel     = vel;
             }
             if (isBalancing) {
                 vRef += clampf(cmd.vel - vRef, -maxDv, maxDv);
-                pRef += vRef * dtCtrl;
                 if (fabsf(vRef) > 0.005f) {
-                    // Limit setpoint lag only while actively driving; keep pRef anchored when holding spot
-                    pRef = clampf(pRef, pos - MAX_POS_LAG_M, pos + MAX_POS_LAG_M);
+                    // Pure velocity-tracking while driving (zero position-lag fight, zero posInt windup)
+                    wasDriving  = true;
+                    settleTicks = 0;
+                    settlePeakV = fabsf(vel);
+                    pRef        = pos;
+                } else if (wasDriving) {
+                    // Track pos while decelerating to halt; anchor immediately if settled or shoved mid-stop
+                    ++settleTicks;
+                    float absV = fabsf(vel);
+                    if (absV < STOP_SETTLE_VEL_MPS ||
+                        absV > settlePeakV + STOP_SHOVE_DV_MPS ||
+                        settleTicks >= STOP_SETTLE_MAX_TICKS) {
+                        wasDriving = false;
+                    } else {
+                        pRef = pos;
+                        if (absV < settlePeakV) settlePeakV = absV;
+                    }
                 }
 
                 // Tilt-priority scaling + clamped excess velocity-braking error (full back-EMF preserved)
-                float posWeight = tiltPosWeight(fabsf(theta));
-                float posErr    = clampf(pos - pRef, -MAX_POS_LAG_M, MAX_POS_LAG_M);
-                float velErrRaw = vel - vRef;
-                float velErrFb  = clampf(velErrRaw, -MAX_VEL_FB_MPS, MAX_VEL_FB_MPS);
+                bool  holdingSpot = !wasDriving;
+                float posWeight   = tiltPosWeight(fabsf(theta));
+                float posErr      = clampf(pos - pRef, -MAX_POS_LAG_M, MAX_POS_LAG_M);
+                float velErrRaw   = vel - vRef;
+                float velErrFb    = clampf(velErrRaw, -MAX_VEL_FB_MPS, MAX_VEL_FB_MPS);
                 err[0] = posWeight * posErr;
                 err[1] = velErrFb;
                 err[2] = theta;
@@ -725,9 +774,10 @@ void controlTask(void*) {
                 float uEmf = (float)(KT_MOTOR / R_WHEEL) * (vRef + (velErrRaw - velErrFb));
                 uBal = uEmf - kx;
 
+                // Integrate CoM/slope trim only while holding spot near rest (never during driving or shoves)
                 float vb = safeBatteryVoltage();
                 bool balSaturated = (fabsf(uBal) >= vb);
-                if (!balSaturated || (uBal * posErr < 0.0f)) {
+                if (holdingSpot && fabsf(vel) < POS_INT_VEL_GATE_MPS && (!balSaturated || (uBal * posErr < 0.0f))) {
                     posInt = clampf(posInt + posWeight * posErr * dtCtrl, -MAX_POS_INT_MS, MAX_POS_INT_MS);
                 }
 
