@@ -51,9 +51,8 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
 #
 CONFIG_BLUEPAD32_PLATFORM_CUSTOM=y
 CONFIG_BLUEPAD32_MAX_DEVICES=4
-# Arduino Serial conflicts with the console
-# To disable replace "y" with "n"
-CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE=y
+# Arduino Serial conflicts with the Bluepad32 console -> disabled so Serial works cleanly
+CONFIG_BLUEPAD32_USB_CONSOLE_ENABLE=n
 # Brings too many issues with Arduino users. Disable it by default.
 # Can be enabled via API.
 CONFIG_BLUEPAD32_ENABLE_VIRTUAL_DEVICE_BY_DEFAULT=n
@@ -79,3 +78,6 @@ CONFIG_ARDUINO_SELECTIVE_RainMaker=n
 # See: https://github.com/bluekitchen/btstack/issues/599
 #
 CONFIG_BTSTACK_AUDIO=n
+
+# Real-time Wi-Fi WebSocket Gamepad Server (esp_http_server)
+CONFIG_HTTPD_WS_SUPPORT=y

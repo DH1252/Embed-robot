@@ -40,9 +40,10 @@ HALF_TRACK_M = 0.090  # Half wheel-to-wheel track (180 mm track)
 L_COM_FW = 0.064  # Top-mounted 3S 18650 battery pack
 I_BODY_FW = 0.0020
 I_ROTOR_REFL = 5.0e-5  # Reflected 1:46.8 motor rotor inertia per wheel (matches XML armature)
-R_MOTOR = 24.0   # Effective resistance incl. 1:46.8 gearbox efficiency (4.4 kg*cm @ 12V)
+R_MOTOR = 16.0   # Effective resistance incl. 1:46.8 gearbox losses (calibrated from floor tests)
 R_MOTOR_ARM = 6.7  # Electrical armature resistance (12 V / 1.8 A stall) for battery current draw
 KT_MOTOR = 0.88  # 12V 130 RPM (13.6 rad/s no-load) -> Ke = 0.88 V/(rad/s)
+EMF_COMP_FRAC = 0.65  # Partial back-EMF decoupling before DARE (cuts HF resonance gain 3.3x, zero phase lag)
 GRAVITY = 9.81
 
 CPR_WHEEL = 2059.2  # 11 PPR * 4x quadrature * 46.8:1
@@ -66,28 +67,33 @@ MAX_POS_INT_MS = 3.5
 ATT_KF_R_BASE = 0.35
 ATT_KF_R_DYN = 25.0       # Inflate accel variance during linear accel / shove impacts
 A_AXLE_MAX_MPS2 = 12.0    # Clamp encoder-derived axle acceleration before gravity compensation
-POS_INT_VEL_GATE_MPS = 0.025  # Integrate CoM/slope trim only near rest (not during driving/shoves)
+POS_INT_VEL_GATE_MPS = 0.035  # Integrate CoM/slope trim only near rest (not during driving/shoves)
 STOP_SETTLE_VEL_MPS = 0.025
 STOP_SHOVE_DV_MPS = 0.03
 STOP_SETTLE_MAX_TICKS = 120   # Max 0.30 s braking settle window before anchoring p_ref
 
 MAX_YAW_RADS = 1.50
-KP_YAW_RATE = 1.80
-KI_YAW_RATE = 4.50
+KP_YAW_RATE = 1.40
+KI_YAW_RATE = 3.50
+KP_YAW_HOLD = 4.00        # Calm heading-lock P gain when cmd_yaw == 0 (V/rad, backlash-safe)
+KI_YAW_HOLD = 3.50        # Heading-lock I gain to cancel motor mismatch while driving straight (V/(rad*s))
+KD_YAW_HOLD = 0.45        # Heading-lock D damping on yaw rate (V/(rad/s))
 MAX_YAW_VOLTS = 3.50
 MAX_YAW_INT_RAD = 1.50
+MAX_YAW_HOLD_INT = 0.80   # Heading-lock integral anti-windup clamp (rad*s -> up to 2.8 V trim)
+YAW_BIAS_TRACK_ALPHA = 0.002  # Slow standstill Z-gyro bias adaptation via encoder diff yaw rate
 
 V_BATT = 11.4
 R_BATT_INT = 0.20  # 3S 18650 pack internal resistance (Ohm) for realistic voltage sag
-DEADBAND_DUTY = 0.035
-U_DEADBAND_MIN = 0.30
+DEADBAND_DUTY = 0.015
+U_DEADBAND_MIN = 0.50
 
 # Tuning presets: (Q_diag[5], R_weight) for 130 RPM + 65 mm wheels + top 3S battery
 PRESETS: Dict[str, Tuple[Tuple[float, float, float, float, float], float]] = {
-    # Tight, calm station-keeping (crisp return-to-spot after shoves & payload trim)
-    "standstill": ((120.0, 15.0, 220.0, 2.0, 40.0), 5.0),
+    # Tight, calm station-keeping (HF resonance-safe, crisp shove catch & fast CoM trim)
+    "standstill": ((200.0, 10.0, 600.0, 1.0, 65.0), 8.0),
     # Snappier general-purpose driving
-    "balanced": ((35.0, 10.0, 200.0, 2.0, 15.0), 4.0),
+    "balanced": ((80.0, 8.0, 500.0, 1.0, 28.0), 7.0),
 }
 
 
@@ -97,6 +103,14 @@ def clamp(x: float, lo: float, hi: float) -> float:
     if x > hi:
         return hi
     return x
+
+
+def wrap_pi(angle: float) -> float:
+    while angle > math.pi:
+        angle -= 2.0 * math.pi
+    while angle < -math.pi:
+        angle += 2.0 * math.pi
+    return angle
 
 
 def tilt_pos_weight(abs_theta: float) -> float:
@@ -242,15 +256,16 @@ def compute_lqi_dare(
 
     alpha = (2.0 * KT_MOTOR) / R_MOTOR
     beta = (2.0 * KT_MOTOR * KT_MOTOR) / R_MOTOR
+    beta_eff = (1.0 - EMF_COMP_FRAC) * beta
     c_p = (j_eff / r_wheel + m_body * l_com) / det
     c_th = (m_eff + m_body * l_com / r_wheel) / det
 
     ac = np.array(
         [
             [0.0, 1.0, 0.0, 0.0, 0.0],
-            [0.0, -c_p * beta / r_wheel, -((m_body * l_com) ** 2) * GRAVITY / det, c_p * beta, 0.0],
+            [0.0, -c_p * beta_eff / r_wheel, -((m_body * l_com) ** 2) * GRAVITY / det, c_p * beta_eff, 0.0],
             [0.0, 0.0, 0.0, 1.0, 0.0],
-            [0.0, c_th * beta / r_wheel, m_eff * m_body * GRAVITY * l_com / det, -c_th * beta, 0.0],
+            [0.0, c_th * beta_eff / r_wheel, m_eff * m_body * GRAVITY * l_com / det, -c_th * beta_eff, 0.0],
             [1.0, 0.0, 0.0, 0.0, 0.0],
         ],
         dtype=np.float64,
@@ -283,7 +298,10 @@ def compute_lqi_dare(
             break
         p = p_next
 
-    return k.ravel()
+    k_vec = k.ravel()
+    k_vec[1] -= EMF_COMP_FRAC * (KT_MOTOR / r_wheel)
+    k_vec[3] += EMF_COMP_FRAC * KT_MOTOR
+    return k_vec
 
 
 def extract_mujoco_body_params(model: mujoco.MjModel) -> Tuple[float, float, float]:
@@ -422,6 +440,10 @@ class FirmwareController:
         self.p_ref = 0.0
         self.pos_int = 0.0
         self.yaw_int = 0.0
+        self.yaw_hold_int = 0.0
+        self.yaw_angle = 0.0
+        self.yaw_ref = 0.0
+        self.yaw_rate_enc = 0.0
         self.prev_cmd_yaw = 0.0
         self.was_driving = False
         self.settle_ticks = 0
@@ -464,6 +486,11 @@ class FirmwareController:
         acc_x = self.lpf_acc_x.step(in_acc_x)
         acc_z = self.lpf_acc_z.step(in_acc_z)
 
+        # Integrate debiased Z-gyro at full 800 Hz for slip-free heading tracking
+        yaw_rate = gyr_y - self.yaw_gyro_bias
+        if self.is_balancing:
+            self.yaw_angle = wrap_pi(self.yaw_angle + yaw_rate * DT_IMU)
+
         # Subtract encoder-derived axle acceleration from proper gravity and inflate R during accel/impacts
         if self.is_balancing:
             a_use = clamp(self.a_axle, -A_AXLE_MAX_MPS2, A_AXLE_MAX_MPS2)
@@ -503,6 +530,8 @@ class FirmwareController:
         vel = self.vel_kf.update(pos, TS_CTRL)
         self.a_axle = 0.95 * self.a_axle + 0.05 * ((vel - self.prev_vel) / TS_CTRL)
         self.prev_vel = vel
+        yaw_rate_enc_raw = ((d_r - d_l) * METERS_PER_TICK) / (2.0 * HALF_TRACK_M * TS_CTRL)
+        self.yaw_rate_enc = 0.95 * self.yaw_rate_enc + 0.05 * yaw_rate_enc_raw
 
         # Disarm on pitch cutoff OR sustained sideways/upside-down fall (50 ms debounce on acc_z)
         if acc_z < 0.35 * GRAVITY:
@@ -514,7 +543,8 @@ class FirmwareController:
             self.is_balancing = False
             self.total_ticks_l = 0
             self.total_ticks_r = 0
-            self.v_ref = self.p_ref = self.pos_int = self.yaw_int = 0.0
+            self.v_ref = self.p_ref = self.pos_int = self.yaw_int = self.yaw_hold_int = 0.0
+            self.yaw_angle = self.yaw_ref = self.yaw_rate_enc = 0.0
             self.prev_cmd_yaw = 0.0
             self.was_driving = False
             self.settle_ticks = 0
@@ -531,6 +561,10 @@ class FirmwareController:
             self.p_ref = pos
             self.pos_int = 0.0
             self.yaw_int = 0.0
+            self.yaw_hold_int = 0.0
+            self.yaw_angle = 0.0
+            self.yaw_ref = 0.0
+            self.yaw_rate_enc = 0.0
             self.was_driving = False
             self.settle_ticks = 0
             self.settle_peak_v = 0.0
@@ -580,20 +614,41 @@ class FirmwareController:
             if holding_spot and abs(vel) < POS_INT_VEL_GATE_MPS and (not bal_sat or (u_bal * pos_err < 0.0)):
                 self.pos_int = clamp(self.pos_int + pos_weight * pos_err * TS_CTRL, -MAX_POS_INT_MS, MAX_POS_INT_MS)
 
-            # Reset yaw integral when turning stops so heading locks immediately with no coasting tail
-            if abs(cmd_yaw) < 1e-4 and abs(self.prev_cmd_yaw) >= 1e-4:
-                self.yaw_int = 0.0
-            self.prev_cmd_yaw = cmd_yaw
+            # Slowly track thermal Z-gyro bias drift when stationary with no turn command
+            if holding_spot and abs(cmd_yaw) < 1e-4 and abs(vel) < 0.02 and abs(self.yaw_rate_enc) < 0.05:
+                self.yaw_gyro_bias += YAW_BIAS_TRACK_ALPHA * ((gyr_y - self.yaw_rate_enc) - self.yaw_gyro_bias)
 
-            yaw_err = cmd_yaw - (gyr_y - self.yaw_gyro_bias)
-            u_yaw_ff = (KT_MOTOR * HALF_TRACK_M / R_WHEEL) * cmd_yaw
-            u_yaw_raw = u_yaw_ff + KP_YAW_RATE * yaw_err + KI_YAW_RATE * self.yaw_int
             yaw_limit = min(MAX_YAW_VOLTS, max(0.0, V_BATT - abs(u_bal)))
-            u_yaw = clamp(u_yaw_raw, -yaw_limit, yaw_limit)
+            if abs(cmd_yaw) >= 1e-4:
+                # Active turn command: Yaw Rate PI + back-EMF feedforward; yaw_ref tracks heading
+                self.yaw_ref = self.yaw_angle
+                self.yaw_hold_int = 0.0
+                yaw_err = cmd_yaw - yaw_rate
+                u_yaw_ff = (KT_MOTOR * HALF_TRACK_M / R_WHEEL) * cmd_yaw
+                u_yaw_raw = u_yaw_ff + KP_YAW_RATE * yaw_err + KI_YAW_RATE * self.yaw_int
+                u_yaw = clamp(u_yaw_raw, -yaw_limit, yaw_limit)
 
-            yaw_sat = abs(u_yaw_raw) > yaw_limit
-            if not yaw_sat or (u_yaw_raw * yaw_err < 0.0):
-                self.yaw_int = clamp(self.yaw_int + yaw_err * TS_CTRL, -MAX_YAW_INT_RAD, MAX_YAW_INT_RAD)
+                yaw_sat = abs(u_yaw_raw) > yaw_limit
+                if not yaw_sat or (u_yaw_raw * yaw_err < 0.0):
+                    self.yaw_int = clamp(self.yaw_int + yaw_err * TS_CTRL, -MAX_YAW_INT_RAD, MAX_YAW_INT_RAD)
+            else:
+                # Yaw command == 0: lock exact heading where turning stopped (or startup heading)
+                if abs(self.prev_cmd_yaw) >= 1e-4:
+                    self.yaw_int = 0.0
+                    self.yaw_hold_int = 0.0
+                    self.yaw_ref = self.yaw_angle
+                yaw_ang_err = wrap_pi(self.yaw_ref - self.yaw_angle)
+                u_yaw_raw = KP_YAW_HOLD * yaw_ang_err + KI_YAW_HOLD * self.yaw_hold_int - KD_YAW_HOLD * yaw_rate
+                u_yaw = clamp(u_yaw_raw, -yaw_limit, yaw_limit)
+
+                yaw_sat = abs(u_yaw_raw) > yaw_limit
+                if not yaw_sat or (u_yaw_raw * yaw_ang_err < 0.0):
+                    self.yaw_hold_int = clamp(
+                        self.yaw_hold_int + yaw_ang_err * TS_CTRL,
+                        -MAX_YAW_HOLD_INT,
+                        MAX_YAW_HOLD_INT,
+                    )
+            self.prev_cmd_yaw = cmd_yaw
 
             self.last_u_bal = u_bal
             self.last_u_yaw = u_yaw

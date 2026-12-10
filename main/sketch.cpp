@@ -1,12 +1,56 @@
+#ifndef HW_CONNECTION_TEST
+
 #include <Arduino.h>
-#include <Bluepad32.h>
 #include <INA226.h>
 #include <Wire.h>
 #include <bmi160.h>
 #include <math.h>
+#include <stdarg.h>
 #include "driver/gpio.h"
 #include "driver/pulse_cnt.h"
 #include "esp_dsp.h"
+#include "soc/soc_caps.h"
+#include "wifi_gamepad.h"
+
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+#include <HWCDC.h>
+#endif
+
+// ==================== DUAL SERIAL LOGGING (UART0 + NATIVE USB-JTAG) ====================
+// Mirrors startup messages & 20 Hz telemetry to both ESP32-S3 USB-C ports (non-blocking).
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+static HWCDC usbLog;
+#endif
+
+static void initLogSerial() {
+    Serial.begin(115200);
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    usbLog.begin();
+    usbLog.setTxTimeoutMs(1);
+#endif
+}
+
+static void logPrintln(const char *s) {
+    Serial.println(s);
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    if (usbLog.isConnected()) usbLog.println(s);
+#endif
+}
+
+static void logPrintf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void logPrintf(const char *fmt, ...) {
+    char buf[192];
+    va_list args;
+    va_start(args, fmt);
+    int len = vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (len <= 0) return;
+    size_t n = ((size_t)len < sizeof(buf)) ? (size_t)len : (sizeof(buf) - 1);
+    Serial.write((const uint8_t *)buf, n);
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    if (usbLog.isConnected()) usbLog.write((const uint8_t *)buf, n);
+#endif
+}
 
 // ==================== PIN DEFINITIONS (ESP32-S3-N16R8) ====================
 // DFRobot Gravity BMI160 (SEN0250) on dedicated I2C1 / Wire1 (Core 1)
@@ -31,7 +75,7 @@ constexpr int PIN_ENC_L_B = 21;
 constexpr int PIN_ENC_R_A = 38;
 constexpr int PIN_ENC_R_B = 39;
 
-// INA226 (I2C0 on Core 0)
+// INA226 (I2C0, polled at 20 Hz in Arduino loop)
 constexpr int PIN_I2C_SDA = 41;
 constexpr int PIN_I2C_SCL = 42;
 
@@ -50,16 +94,21 @@ constexpr double L_COM       = 0.064;          // Axle-to-CoM height (m) with to
 constexpr double I_BODY      = 0.0020;         // Body pitch inertia at CoM (kg*m^2) with top 3S pack
 constexpr double I_ROTOR_REFL = 5.0e-5;        // Reflected 1:46.8 motor rotor inertia per wheel (kg*m^2)
 constexpr double I_WHEEL     = 0.5 * M_WHEEL * R_WHEEL * R_WHEEL + I_ROTOR_REFL;
-constexpr double R_MOTOR     = 24.0;           // Effective resistance incl. 1:46.8 gearbox efficiency (4.4 kg*cm @ 12V)
+constexpr double R_MOTOR     = 16.0;           // Effective resistance incl. 1:46.8 gearbox losses (calibrated from floor tests)
 constexpr double KT_MOTOR    = 0.88;           // 12V 130 RPM (13.6 rad/s no-load) -> Ke = 0.88 V/(rad/s)
+constexpr double EMF_COMP_FRAC = 0.65;         // Partial back-EMF decoupling before DARE (prevents fighting 1:46.8 viscous damping & cuts HF resonance gain 3.3x)
 constexpr double GRAVITY     = 9.81;
 
 // 4x quadrature CPR: 11 PPR * 4 * 46.8 = 2059.2 (130 RPM JGA25-370, 1:46.8)
 constexpr float CPR_WHEEL       = 2059.2f;
 constexpr float METERS_PER_TICK = (2.0f * (float)M_PI * (float)R_WHEEL) / CPR_WHEEL;
 
-constexpr int LEFT_ENC_SIGN  =  1;
-constexpr int RIGHT_ENC_SIGN = -1;
+// Set true if 'l' in hw_test spins the wheel on your RIGHT when facing the +th forward direction
+constexpr bool  SWAP_LR_SIDE   = false;
+constexpr int   LEFT_ENC_SIGN  = SWAP_LR_SIDE ? -1 :  1;
+constexpr int   RIGHT_ENC_SIGN = SWAP_LR_SIDE ?  1 : -1;
+// BMI160 mounted flat face-up (+Z up) rotated 180 deg around Z -> negate X & Y axes (+Z yaw unchanged)
+constexpr float IMU_XY_SIGN    = -1.0f;
 
 struct MotorChannel {
     int in1;
@@ -68,8 +117,12 @@ struct MotorChannel {
     int sign;
 };
 
-constexpr MotorChannel MOTOR_L = { PIN_AIN1, PIN_AIN2, PIN_PWMA,  1 };
-constexpr MotorChannel MOTOR_R = { PIN_BIN1, PIN_BIN2, PIN_PWMB, -1 };
+constexpr MotorChannel MOTOR_L = SWAP_LR_SIDE
+    ? MotorChannel{ PIN_BIN1, PIN_BIN2, PIN_PWMB, -1 }
+    : MotorChannel{ PIN_AIN1, PIN_AIN2, PIN_PWMA,  1 };
+constexpr MotorChannel MOTOR_R = SWAP_LR_SIDE
+    ? MotorChannel{ PIN_AIN1, PIN_AIN2, PIN_PWMA,  1 }
+    : MotorChannel{ PIN_BIN1, PIN_BIN2, PIN_PWMB, -1 };
 
 // ==================== LQI, FILTER, BATTERY & GAMEPAD SETTINGS ====================
 // 1 = Tight standstill hold (minimal in-place jitter), 0 = Snappier balanced driving
@@ -77,13 +130,13 @@ constexpr MotorChannel MOTOR_R = { PIN_BIN1, PIN_BIN2, PIN_PWMB, -1 };
 
 constexpr int   LQI_STATES         = 5;        // [pos, vel, theta, thetaDot, int_pos]
 #if TUNING_PRESET_STANDSTILL
-constexpr float Q_DIAG[LQI_STATES] = { 120.0f, 15.0f, 220.0f, 2.0f, 40.0f };
-constexpr float R_WEIGHT           = 5.0f;
+constexpr float Q_DIAG[LQI_STATES] = { 200.0f, 10.0f, 600.0f, 1.0f, 65.0f };
+constexpr float R_WEIGHT           = 8.0f;
 #else
-constexpr float Q_DIAG[LQI_STATES] = { 35.0f, 10.0f, 200.0f, 2.0f, 15.0f };
-constexpr float R_WEIGHT           = 4.0f;
+constexpr float Q_DIAG[LQI_STATES] = { 80.0f, 8.0f, 500.0f, 1.0f, 28.0f };
+constexpr float R_WEIGHT           = 7.0f;
 #endif
-constexpr float MAX_POS_INT_MS     = 3.5f;     // Anti-windup clamp (m*s, ~11 deg CoM trim @ 130 RPM / 65 mm)
+constexpr float MAX_POS_INT_MS     = 3.5f;     // Anti-windup clamp (m*s, ample CoM/slope trim headroom)
 
 constexpr float ACC_LPF_HZ         = 45.0f;
 constexpr float GYR_LPF_HZ         = 80.0f;
@@ -94,8 +147,8 @@ constexpr float TILT_CUTOFF_RAD    = 0.65f;    // ~37 deg shutdown
 constexpr float REENGAGE_TILT_RAD  = 0.15f;    // ~8.6 deg upright re-arm
 constexpr float TILT_PRIO_START_RAD = 0.14f;   // ~8 deg: start relaxing position hold
 constexpr float TILT_PRIO_FULL_RAD  = 0.38f;   // ~22 deg: 100% pitch/velocity priority
-constexpr float DEADBAND_DUTY      = 0.04f;    // Set to ~80-90% of measured floor breakaway duty
-constexpr float U_DEADBAND_MIN     = 0.30f;    // Smooth ramp window (V) through zero crossing (130 RPM)
+constexpr float DEADBAND_DUTY      = 0.015f;   // Smooth stiction bias across zero crossing
+constexpr float U_DEADBAND_MIN     = 0.50f;    // Smooth ramp window (V) through zero crossing
 
 // 3S 18650 INA226 voltage protection
 constexpr float V_BATT_FALLBACK    = 11.4f;    // Used if INA226 fails to respond
@@ -116,17 +169,20 @@ constexpr float ACC_LSB_TO_MPS2    = (float)GRAVITY / ACC_1G_LSB;
 constexpr float ATT_KF_R_BASE      = 0.35f;    // Nominal pitch-accel variance
 constexpr float ATT_KF_R_DYN       = 25.0f;    // Dynamic variance gain during linear accel / shove impacts
 constexpr float A_AXLE_MAX_MPS2    = 12.0f;    // Clamp encoder-derived axle acceleration before gravity compensation
-constexpr float POS_INT_VEL_GATE_MPS = 0.025f; // Integrate CoM/slope trim only near rest (not during driving/shoves)
+constexpr float POS_INT_VEL_GATE_MPS = 0.035f; // Integrate CoM/slope trim only near rest (not during driving/shoves)
 constexpr float STOP_SETTLE_VEL_MPS  = 0.025f;
 constexpr float STOP_SHOVE_DV_MPS    = 0.03f;
 constexpr int   STOP_SETTLE_MAX_TICKS = 120;   // Max 0.30 s braking settle window before anchoring pRef
-constexpr float MAX_YAW_RADS       = 1.50f;    // Matches 130 RPM + 65 mm wheel MAX_YAW_VOLTS = 3.50 V linearly
-constexpr float KP_YAW_RATE        = 1.80f;
-constexpr float KI_YAW_RATE        = 4.50f;
+constexpr float MAX_YAW_RADS       = 1.50f;    // Matches 130 RPM + 65 mm wheel MAX_YAW_VOLTS linearly
+constexpr float KP_YAW_RATE        = 1.40f;
+constexpr float KI_YAW_RATE        = 3.50f;
+constexpr float KP_YAW_HOLD        = 4.00f;    // Calm heading-lock P gain when cmd.yaw == 0 (V/rad, backlash-safe)
+constexpr float KI_YAW_HOLD        = 3.50f;    // Heading-lock I gain to cancel L/R motor mismatch driving straight
+constexpr float KD_YAW_HOLD        = 0.45f;    // Heading-lock D damping on yaw rate (V/(rad/s))
 constexpr float MAX_YAW_VOLTS      = 3.50f;
-constexpr float MAX_YAW_INT_RAD    = 1.50f;    // Yaw PI anti-windup clamp (rad)
-constexpr float TRIGGER_DEADZONE   = 0.05f;
-constexpr float STICK_DEADZONE     = 0.08f;
+constexpr float MAX_YAW_INT_RAD    = 1.50f;    // Active-turn yaw PI anti-windup clamp (rad)
+constexpr float MAX_YAW_HOLD_INT   = 0.80f;    // Heading-lock integral anti-windup clamp (rad*s -> up to 2.8 V trim)
+constexpr float YAW_BIAS_TRACK_ALPHA = 0.002f; // Slow standstill Z-gyro bias adaptation via encoder diff yaw rate
 
 constexpr int   PWM_FREQ_HZ        = 25000;
 constexpr int   PWM_RES_BITS       = 10;
@@ -144,15 +200,14 @@ static inline float clampf(float x, float lo, float hi) {
     return x;
 }
 
-static inline float tiltPosWeight(float absTheta) {
-    return clampf((TILT_PRIO_FULL_RAD - absTheta) / (TILT_PRIO_FULL_RAD - TILT_PRIO_START_RAD), 0.0f, 1.0f);
+static inline float wrapPi(float a) {
+    while (a >  (float)M_PI) a -= 2.0f * (float)M_PI;
+    while (a < -(float)M_PI) a += 2.0f * (float)M_PI;
+    return a;
 }
 
-static float applyDeadzone(float val, float dz) {
-    float mag = fabsf(val);
-    if (mag < dz) return 0.0f;
-    float scaled = (mag - dz) / (1.0f - dz);
-    return (val > 0.0f) ? scaled : -scaled;
+static inline float tiltPosWeight(float absTheta) {
+    return clampf((TILT_PRIO_FULL_RAD - absTheta) / (TILT_PRIO_FULL_RAD - TILT_PRIO_START_RAD), 0.0f, 1.0f);
 }
 
 struct ImuSample {
@@ -173,6 +228,8 @@ struct Telemetry {
     float vel    = 0.0f;
     float posInt = 0.0f;
     float u      = 0.0f;
+    float yaw    = 0.0f;
+    float uYaw   = 0.0f;
 };
 
 // ==================== INLINE 2x2 FPU KALMAN FILTERS ====================
@@ -262,7 +319,6 @@ pcnt_unit_handle_t pcntLeft  = nullptr;
 pcnt_unit_handle_t pcntRight = nullptr;
 
 TaskHandle_t ctrlTaskHandle = nullptr;
-ControllerPtr activeCtl     = nullptr;
 
 portMUX_TYPE sharedMux = portMUX_INITIALIZER_UNLOCKED;
 ControlCmd sharedCmd;
@@ -278,10 +334,10 @@ static inline float safeBatteryVoltage() {
     return (vb < V_BATT_SAFE_FLOOR) ? V_BATT_SAFE_FLOOR : vb;
 }
 
-// ==================== INA226 I2C DRIVER (CORE 0, RobTillaart/INA226) ====================
+// ==================== INA226 I2C0 DRIVER (RobTillaart/INA226) ====================
 bool initINA226() {
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
-    Wire.setTimeOut(5); // Prevent an I2C bus fault from stalling BLE
+    Wire.setTimeOut(5); // Prevent an I2C bus fault from stalling loop/BLE
 
     if (!ina226.begin()) return false;
     ina226.setAverage(INA226_16_SAMPLES);
@@ -296,24 +352,6 @@ bool readValidBatteryVoltage(float &voltsOut) {
     if (v <= V_BATT_VALID_MIN || v >= V_BATT_VALID_MAX) return false;
     voltsOut = v;
     return true;
-}
-
-// ==================== BLUEPAD32 CALLBACKS (CORE 0) ====================
-void onConnectedController(ControllerPtr ctl) {
-    if (activeCtl == nullptr) {
-        activeCtl = ctl;
-        Serial.println("BLE Gamepad connected.");
-    }
-}
-
-void onDisconnectedController(ControllerPtr ctl) {
-    if (activeCtl == ctl) {
-        activeCtl = nullptr;
-        portENTER_CRITICAL(&sharedMux);
-        sharedCmd = {};
-        portEXIT_CRITICAL(&sharedMux);
-        Serial.println("BLE Gamepad disconnected.");
-    }
 }
 
 // ==================== ESP-DSP ACCELERATED 5-STATE LQI DARE SOLVER ====================
@@ -336,15 +374,16 @@ void computeLQI_ESPDSP(float K_out[LQI_STATES]) {
 
     double alpha = (2.0 * KT_MOTOR) / R_MOTOR;
     double beta  = (2.0 * KT_MOTOR * KT_MOTOR) / R_MOTOR;
+    double betaEff = (1.0 - EMF_COMP_FRAC) * beta; // Decoupled viscous back-EMF for DARE
     double c_p   = (J_eff / R_WHEEL + M_BODY * L_COM) / det;
     double c_th  = (M_eff + M_BODY * L_COM / R_WHEEL) / det;
 
     // Augmented state x = [pos, vel, theta, thetaDot, int_pos], d(int_pos)/dt = pos
     double Ac[LQI_STATES][LQI_STATES] = {
         {0.0, 1.0, 0.0, 0.0, 0.0},
-        {0.0, -c_p * beta / R_WHEEL, -(M_BODY * L_COM) * (M_BODY * L_COM) * GRAVITY / det,  c_p * beta, 0.0},
+        {0.0, -c_p * betaEff / R_WHEEL, -(M_BODY * L_COM) * (M_BODY * L_COM) * GRAVITY / det,  c_p * betaEff, 0.0},
         {0.0, 0.0, 0.0, 1.0, 0.0},
-        {0.0,  c_th * beta / R_WHEEL, M_eff * M_BODY * GRAVITY * L_COM / det,              -c_th * beta, 0.0},
+        {0.0,  c_th * betaEff / R_WHEEL, M_eff * M_BODY * GRAVITY * L_COM / det,              -c_th * betaEff, 0.0},
         {1.0, 0.0, 0.0, 0.0, 0.0}
     };
     double Bc[LQI_STATES] = { 0.0, c_p * alpha, 0.0, -c_th * alpha, 0.0 };
@@ -421,6 +460,9 @@ void computeLQI_ESPDSP(float K_out[LQI_STATES]) {
     }
 
     for (int i = 0; i < LQI_STATES; ++i) K_out[i] = K[i];
+    // Fold inner partial back-EMF loop u_emf = EMF_COMP_FRAC * (KT/r * v - KT * thetaDot) into u = -K_out * x
+    K_out[1] -= (float)(EMF_COMP_FRAC * (KT_MOTOR / R_WHEEL));
+    K_out[3] += (float)(EMF_COMP_FRAC * KT_MOTOR);
 }
 
 // ==================== BMI160 I2C1 DRIVER (800 HZ ODR, Bosch BMI160_SensorAPI) ====================
@@ -466,7 +508,7 @@ bool initBMI160() {
         bmi160Dev.id = BMI160_ADDR_ALT;
         if (bmi160_init(&bmi160Dev) != BMI160_OK) return false;
     }
-    Serial.printf("BMI160 I2C1 OK at 0x%02X\n", bmi160Dev.id);
+    logPrintf("BMI160 I2C1 OK at 0x%02X\n", bmi160Dev.id);
 
     // 800 Hz ODR: Accel OSR4 ±2g, Gyro OSR2 ±500 dps
     bmi160Dev.accel_cfg.odr   = BMI160_ACCEL_ODR_800HZ;
@@ -499,10 +541,15 @@ static bool readFilteredIMU(ImuSample &out) {
     if (bmi160_get_sensor_data(BMI160_ACCEL_SEL | BMI160_GYRO_SEL, &accel, &gyro, &bmi160Dev) != BMI160_OK) {
         return false;
     }
+    // Reject impossible all-zero burst (indicates stuck-low I2C SDA line)
+    if (accel.x == 0 && accel.y == 0 && accel.z == 0 &&
+        gyro.x == 0 && gyro.y == 0 && gyro.z == 0) {
+        return false;
+    }
 
-    float inGyrP = (float)gyro.y * GYRO_LSB_TO_RADS;
+    float inGyrP = IMU_XY_SIGN * (float)gyro.y * GYRO_LSB_TO_RADS;
     float inGyrY = (float)gyro.z * GYRO_LSB_TO_RADS;
-    float inAccX = (float)accel.x;
+    float inAccX = IMU_XY_SIGN * (float)accel.x;
     float inAccZ = (float)accel.z;
 
     dsps_biquad_f32(&inGyrP, &out.gyrP, 1, coefGyr, wGyrP);
@@ -513,29 +560,49 @@ static bool readFilteredIMU(ImuSample &out) {
 }
 
 static void calibrateIMU() {
-    // Prime biquad delay lines and estimate stationary gyro biases + initial pitch (~1 s at 800 Hz)
-    constexpr int CAL_SAMPLES = 800;
-    constexpr int PRIME_SKIP  = 100;
-    double sumGyrP = 0.0, sumGyrY = 0.0, sumAccAngle = 0.0;
-    int count = 0;
+    // Prime biquad delay lines and estimate stationary gyro biases + initial pitch (~1 s at 800 Hz).
+    // Retry automatically if the robot is bumped/moved during calibration so bias is never corrupted.
+    constexpr int   CAL_SAMPLES     = 800;
+    constexpr int   PRIME_SKIP      = 100;
+    constexpr float MAX_STILL_P2P   = 0.15f; // ~8.6 deg/s max peak-to-peak gyro motion while still
+    constexpr int   MAX_CAL_ATTEMPTS = 5;
 
-    for (int i = 0; i < CAL_SAMPLES; ++i) {
-        ImuSample s = {};
-        if (readFilteredIMU(s) && i >= PRIME_SKIP) {
-            sumGyrP     += (double)s.gyrP;
-            sumGyrY     += (double)s.gyrY;
-            // Right-handed BMI160 (+X fwd, +Y left, +Z up): +pitch gives +gyrY and -accX
-            sumAccAngle += atan2(-(double)s.accX, (double)s.accZ) - THETA_OFFSET_RAD;
-            ++count;
+    for (int attempt = 1; attempt <= MAX_CAL_ATTEMPTS; ++attempt) {
+        double sumGyrP = 0.0, sumGyrY = 0.0, sumAccAngle = 0.0;
+        float minP =  1e9f, maxP = -1e9f;
+        float minY =  1e9f, maxY = -1e9f;
+        int count = 0;
+
+        for (int i = 0; i < CAL_SAMPLES; ++i) {
+            ImuSample s = {};
+            if (readFilteredIMU(s) && i >= PRIME_SKIP) {
+                sumGyrP     += (double)s.gyrP;
+                sumGyrY     += (double)s.gyrY;
+                // Right-handed BMI160 (+X fwd, +Y left, +Z up): +pitch gives +gyrY and -accX
+                sumAccAngle += atan2(-(double)s.accX, (double)s.accZ) - THETA_OFFSET_RAD;
+                if (s.gyrP < minP) minP = s.gyrP;
+                if (s.gyrP > maxP) maxP = s.gyrP;
+                if (s.gyrY < minY) minY = s.gyrY;
+                if (s.gyrY > maxY) maxY = s.gyrY;
+                ++count;
+            }
+            delayMicroseconds(1250);
         }
-        delayMicroseconds(1250);
-    }
 
-    if (count > 0) {
-        attKF.bias  = (float)(sumGyrP / count);
-        attKF.angle = (float)(sumAccAngle / count);
-        yawGyroBias = (float)(sumGyrY / count);
+        if (count > 0) {
+            attKF.bias  = (float)(sumGyrP / count);
+            attKF.angle = (float)(sumAccAngle / count);
+            yawGyroBias = (float)(sumGyrY / count);
+            if ((maxP - minP) <= MAX_STILL_P2P && (maxY - minY) <= MAX_STILL_P2P) {
+                logPrintf("IMU cal OK (pitch=%.2fdeg, bP=%.4f, bY=%.4f rad/s)\n",
+                          attKF.angle * 57.2958f, attKF.bias, yawGyroBias);
+                return;
+            }
+            logPrintf("IMU moved during cal (%d/%d) — hold robot still...\n", attempt, MAX_CAL_ATTEMPTS);
+        }
+        delay(200);
     }
+    logPrintln("IMU cal finished after max retries.");
 }
 
 // ==================== HARDWARE PCNT QUADRATURE ====================
@@ -578,8 +645,13 @@ static pcnt_unit_handle_t initPCNTUnit(int pinA, int pinB) {
 }
 
 static void initEncoders() {
-    pcntLeft  = initPCNTUnit(PIN_ENC_L_A, PIN_ENC_L_B);
-    pcntRight = initPCNTUnit(PIN_ENC_R_A, PIN_ENC_R_B);
+    if (SWAP_LR_SIDE) {
+        pcntLeft  = initPCNTUnit(PIN_ENC_R_A, PIN_ENC_R_B);
+        pcntRight = initPCNTUnit(PIN_ENC_L_A, PIN_ENC_L_B);
+    } else {
+        pcntLeft  = initPCNTUnit(PIN_ENC_L_A, PIN_ENC_L_B);
+        pcntRight = initPCNTUnit(PIN_ENC_R_A, PIN_ENC_R_B);
+    }
 }
 
 static void readEncoderDeltas(int &dL, int &dR) {
@@ -624,6 +696,10 @@ static void stopMotors() {
     digitalWrite(PIN_STBY, LOW);
     ledcWrite(PIN_PWMA, 0);
     ledcWrite(PIN_PWMB, 0);
+    digitalWrite(PIN_AIN1, LOW);
+    digitalWrite(PIN_AIN2, LOW);
+    digitalWrite(PIN_BIN1, LOW);
+    digitalWrite(PIN_BIN2, LOW);
 }
 
 // ==================== 800 HZ IMU / 400 HZ LQI TASK (CORE 1) ====================
@@ -636,6 +712,7 @@ void IRAM_ATTR imuDrdyISR() {
 void controlTask(void*) {
     int64_t totalTicksL = 0, totalTicksR = 0;
     float vRef = 0.0f, pRef = 0.0f, posInt = 0.0f, yawInt = 0.0f, prevCmdYaw = 0.0f;
+    float yawHoldInt = 0.0f, yawAngle = 0.0f, yawRef = 0.0f, yawRateEnc = 0.0f;
     float prevVel = 0.0f, aAxle = 0.0f, settlePeakV = 0.0f;
     bool wasDriving = false;
     int settleTicks = 0;
@@ -651,6 +728,7 @@ void controlTask(void*) {
         isBalancing = false;
         totalTicksL = totalTicksR = 0;
         vRef = pRef = posInt = yawInt = prevCmdYaw = 0.0f;
+        yawHoldInt = yawAngle = yawRef = yawRateEnc = 0.0f;
         prevVel = aAxle = settlePeakV = 0.0f;
         wasDriving = false;
         settleTicks = 0;
@@ -659,8 +737,10 @@ void controlTask(void*) {
 
     while (true) {
         if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IMU_DRDY_TIMEOUT_MS)) == 0) {
-            // Failsafe: stop motors if IMU DRDY interrupt stops arriving
+            // Failsafe: stop motors if IMU DRDY interrupt stops arriving; clear any unread DRDY latch
             disarm((float)R_WHEEL * attKF.angle);
+            ImuSample dummy = {};
+            readFilteredIMU(dummy);
             continue;
         }
 
@@ -674,7 +754,12 @@ void controlTask(void*) {
         }
         imuFailCount = 0;
 
-        // 2. 800 Hz Attitude Kalman update (+X fwd, +Y left, +Z up -> +pitch gives -accX, +gyrY)
+        // 2. 800 Hz Attitude Kalman + slip-free Z-gyro heading integration
+        float yawRate = imu.gyrY - yawGyroBias;
+        if (isBalancing) {
+            yawAngle = wrapPi(yawAngle + yawRate * DT_IMU);
+        }
+
         // Subtract encoder-derived axle acceleration from proper gravity and inflate R during accel/impacts
         float axGrav = imu.accX;
         float azGrav = imu.accZ;
@@ -697,8 +782,10 @@ void controlTask(void*) {
 
         int dL = 0, dR = 0;
         readEncoderDeltas(dL, dR);
-        totalTicksL += (int64_t)dL * LEFT_ENC_SIGN;
-        totalTicksR += (int64_t)dR * RIGHT_ENC_SIGN;
+        int dLSigned = dL * LEFT_ENC_SIGN;
+        int dRSigned = dR * RIGHT_ENC_SIGN;
+        totalTicksL += (int64_t)dLSigned;
+        totalTicksR += (int64_t)dRSigned;
 
         // Convert relative wheel-encoder travel into world axle position (removes chassis-pitch coupling)
         float encPos = 0.5f * (float)(totalTicksL + totalTicksR) * METERS_PER_TICK;
@@ -706,6 +793,8 @@ void controlTask(void*) {
         float vel    = velKF.update(pos, dtCtrl);
         aAxle        = 0.95f * aAxle + 0.05f * ((vel - prevVel) / dtCtrl);
         prevVel      = vel;
+        float yawRateEncRaw = ((float)(dRSigned - dLSigned) * METERS_PER_TICK) / (2.0f * (float)HALF_TRACK * dtCtrl);
+        yawRateEnc = 0.95f * yawRateEnc + 0.05f * yawRateEncRaw;
 
         portENTER_CRITICAL(&sharedMux);
         ControlCmd cmd = sharedCmd;
@@ -719,6 +808,7 @@ void controlTask(void*) {
         }
 
         float uBal = 0.0f;
+        float uYaw = 0.0f;
         if (lowBattFault || fabsf(theta) > TILT_CUTOFF_RAD || lowZTicks >= 20) {
             disarm((float)R_WHEEL * theta);
         } else {
@@ -729,6 +819,10 @@ void controlTask(void*) {
                 pRef   = pos;
                 posInt = 0.0f;
                 yawInt = 0.0f;
+                yawHoldInt  = 0.0f;
+                yawAngle    = 0.0f;
+                yawRef      = 0.0f;
+                yawRateEnc  = 0.0f;
                 wasDriving  = false;
                 settleTicks = 0;
                 settlePeakV = 0.0f;
@@ -781,22 +875,42 @@ void controlTask(void*) {
                     posInt = clampf(posInt + posWeight * posErr * dtCtrl, -MAX_POS_INT_MS, MAX_POS_INT_MS);
                 }
 
-                // Yaw PI + back-EMF feedforward; reset integral when turn ends to lock heading immediately
-                if (fabsf(cmd.yaw) < 1e-4f && fabsf(prevCmdYaw) >= 1e-4f) {
-                    yawInt = 0.0f;
+                // Slowly track thermal Z-gyro bias drift when stationary with no turn command
+                if (holdingSpot && fabsf(cmd.yaw) < 1e-4f && fabsf(vel) < 0.02f && fabsf(yawRateEnc) < 0.05f) {
+                    yawGyroBias += YAW_BIAS_TRACK_ALPHA * ((imu.gyrY - yawRateEnc) - yawGyroBias);
+                }
+
+                float yawLimit = fminf(MAX_YAW_VOLTS, fmaxf(0.0f, vb - fabsf(uBal)));
+                if (fabsf(cmd.yaw) >= 1e-4f) {
+                    // Active turn command: Yaw Rate PI + back-EMF feedforward; yawRef tracks heading
+                    yawRef     = yawAngle;
+                    yawHoldInt = 0.0f;
+                    float yawErr  = cmd.yaw - yawRate;
+                    float uYawFf  = (float)(KT_MOTOR * HALF_TRACK / R_WHEEL) * cmd.yaw;
+                    float uYawRaw = uYawFf + KP_YAW_RATE * yawErr + KI_YAW_RATE * yawInt;
+                    uYaw          = clampf(uYawRaw, -yawLimit, yawLimit);
+
+                    bool yawSaturated = (fabsf(uYawRaw) > yawLimit);
+                    if (!yawSaturated || (uYawRaw * yawErr < 0.0f)) {
+                        yawInt = clampf(yawInt + yawErr * dtCtrl, -MAX_YAW_INT_RAD, MAX_YAW_INT_RAD);
+                    }
+                } else {
+                    // Yaw command == 0: lock exact heading where turning stopped (or startup heading)
+                    if (fabsf(prevCmdYaw) >= 1e-4f) {
+                        yawInt     = 0.0f;
+                        yawHoldInt = 0.0f;
+                        yawRef     = yawAngle;
+                    }
+                    float yawAngErr = wrapPi(yawRef - yawAngle);
+                    float uYawRaw   = KP_YAW_HOLD * yawAngErr + KI_YAW_HOLD * yawHoldInt - KD_YAW_HOLD * yawRate;
+                    uYaw            = clampf(uYawRaw, -yawLimit, yawLimit);
+
+                    bool yawSaturated = (fabsf(uYawRaw) > yawLimit);
+                    if (!yawSaturated || (uYawRaw * yawAngErr < 0.0f)) {
+                        yawHoldInt = clampf(yawHoldInt + yawAngErr * dtCtrl, -MAX_YAW_HOLD_INT, MAX_YAW_HOLD_INT);
+                    }
                 }
                 prevCmdYaw = cmd.yaw;
-
-                float yawErr   = cmd.yaw - (imu.gyrY - yawGyroBias);
-                float uYawFf   = (float)(KT_MOTOR * HALF_TRACK / R_WHEEL) * cmd.yaw;
-                float uYawRaw  = uYawFf + KP_YAW_RATE * yawErr + KI_YAW_RATE * yawInt;
-                float yawLimit = fminf(MAX_YAW_VOLTS, fmaxf(0.0f, vb - fabsf(uBal)));
-                float uYaw     = clampf(uYawRaw, -yawLimit, yawLimit);
-
-                bool yawSaturated = (fabsf(uYawRaw) > yawLimit);
-                if (!yawSaturated || (uYawRaw * yawErr < 0.0f)) {
-                    yawInt = clampf(yawInt + yawErr * dtCtrl, -MAX_YAW_INT_RAD, MAX_YAW_INT_RAD);
-                }
 
                 driveMotor(MOTOR_L, uBal - uYaw, vb);
                 driveMotor(MOTOR_R, uBal + uYaw, vb);
@@ -804,21 +918,23 @@ void controlTask(void*) {
         }
 
         portENTER_CRITICAL(&sharedMux);
-        sharedTel = { theta, pos, vel, posInt, uBal };
+        sharedTel = { theta, pos, vel, posInt, uBal, yawAngle, uYaw };
         portEXIT_CRITICAL(&sharedMux);
     }
 }
 
-// ==================== CORE 0 HELPERS ====================
+// ==================== ARDUINO LOOP HELPERS (LOW PRIORITY) ====================
 static void pollGamepad() {
     ControlCmd cmd = {};
-    if (activeCtl && activeCtl->isConnected() && activeCtl->isGamepad()) {
-        float throttle = applyDeadzone((float)activeCtl->throttle() / 1023.0f, TRIGGER_DEADZONE);
-        float brake    = applyDeadzone((float)activeCtl->brake()    / 1023.0f, TRIGGER_DEADZONE);
-        float steer    = applyDeadzone((float)activeCtl->axisX()    / 512.0f,  STICK_DEADZONE);
+    float joyVel = 0.0f, joyYaw = 0.0f;
+    if (wifiGamepadGetCmd(MAX_SPEED_MPS, MAX_YAW_RADS, joyVel, joyYaw)) {
+        cmd.vel = joyVel;
+        cmd.yaw = joyYaw;
+    }
 
-        cmd.vel = (throttle - brake) * MAX_SPEED_MPS;
-        cmd.yaw = -steer * MAX_YAW_RADS;
+    char joyLog[144];
+    while (wifiGamepadPopLog(joyLog, sizeof(joyLog))) {
+        logPrintln(joyLog);
     }
 
     portENTER_CRITICAL(&sharedMux);
@@ -845,14 +961,19 @@ static void pollBatteryAndTelemetry() {
     Telemetry tel = sharedTel;
     portEXIT_CRITICAL(&sharedMux);
 
-    Serial.printf("th:%.2fdeg p:%.3fm v:%.3fm/s z:%.2f u:%.2fV Vb:%.2fV%s\n",
-                  tel.theta * 57.2958f, tel.pos, tel.vel, tel.posInt, tel.u, vBatt,
-                  lowBattFault ? " [LOW BATT]" : "");
+    float thetaDeg = tel.theta * 57.2958f;
+    float yawDeg   = tel.yaw   * 57.2958f;
+    wifiGamepadPushTelemetry(thetaDeg, tel.pos, tel.vel, yawDeg, tel.u, vBatt, isBalancing, lowBattFault);
+
+    logPrintf("th:%.2fdeg p:%.3fm v:%.3fm/s z:%.2f u:%.2fV y:%.1fdeg uy:%.2fV Vb:%.2fV%s\n",
+              thetaDeg, tel.pos, tel.vel, tel.posInt, tel.u,
+              yawDeg, tel.uYaw, vBatt,
+              lowBattFault ? " [LOW BATT]" : "");
 }
 
-// ==================== SETUP & CORE 0 LOOP ====================
+// ==================== SETUP & LOOP ====================
 void setup() {
-    Serial.begin(115200);
+    initLogSerial();
     initMotors();
 
     inaOk = initINA226();
@@ -861,32 +982,40 @@ void setup() {
         float vInit = 0.0f;
         if (readValidBatteryVoltage(vInit)) {
             vBatt = vInit;
-            Serial.printf("INA226 OK, Vbatt = %.2f V\n", vBatt);
+            logPrintf("INA226 OK, Vbatt = %.2f V\n", vBatt);
+            if (vInit < V_BATT_CUTOFF) {
+                lowBattFault = true;
+                logPrintln("LOW BATTERY at boot (< 9.9 V) — motors locked out!");
+            }
         }
     } else {
-        Serial.println("INA226 not found (using nominal 11.4 V fallback).");
+        logPrintln("INA226 not found (using nominal 11.4 V fallback).");
     }
 
     dsps_biquad_gen_lpf_f32(coefAcc, ACC_LPF_HZ / FS_IMU, BUTTERWORTH_Q);
     dsps_biquad_gen_lpf_f32(coefGyr, GYR_LPF_HZ / FS_IMU, BUTTERWORTH_Q);
 
     computeLQI_ESPDSP(K_lqi);
-    Serial.printf("esp-dsp LQI K = [%.3f, %.3f, %.3f, %.3f, %.3f]\n",
-                  K_lqi[0], K_lqi[1], K_lqi[2], K_lqi[3], K_lqi[4]);
+    logPrintf("esp-dsp LQI K = [%.3f, %.3f, %.3f, %.3f, %.3f]\n",
+              K_lqi[0], K_lqi[1], K_lqi[2], K_lqi[3], K_lqi[4]);
 
-    if (!initBMI160()) {
-        Serial.println("BMI160 init failed.");
-        while (true) delay(500);
+    while (!initBMI160()) {
+        logPrintln("BMI160 init failed — retrying in 1 s...");
+        delay(1000);
     }
     calibrateIMU();
     velKF.reset((float)R_WHEEL * attKF.angle);
     initEncoders();
 
-    BP32.setup(&onConnectedController, &onDisconnectedController);
-    BP32.enableVirtualDevice(false);
+    wifiGamepadBegin();
 
+    // Clear any pending BMI160 DRDY before starting controlTask (keeps Wire1 single-owner)
+    ImuSample prime = {};
+    readFilteredIMU(prime);
+
+    // Priority below ESP-IDF ipc1 (24) & esp_timer (22), well above Arduino loop (1)
     xTaskCreatePinnedToCore(controlTask, "ctrl_800_400", 6144, nullptr,
-                            configMAX_PRIORITIES - 1, &ctrlTaskHandle, 1);
+                            configMAX_PRIORITIES - 4, &ctrlTaskHandle, 1);
 
     pinMode(PIN_IMU_INT1, INPUT);
     attachInterrupt(digitalPinToInterrupt(PIN_IMU_INT1), imuDrdyISR, RISING);
@@ -895,12 +1024,13 @@ void setup() {
 void loop() {
     static uint8_t tickDiv = 0;
 
-    BP32.update();
     pollGamepad();
 
-    if (++tickDiv >= 5) { // 20 Hz INA226 polling + telemetry
+    if (++tickDiv >= 5) { // 20 Hz INA226 polling + Serial & WebSocket telemetry
         tickDiv = 0;
         pollBatteryAndTelemetry();
     }
     delay(10);
 }
+
+#endif // !HW_CONNECTION_TEST
