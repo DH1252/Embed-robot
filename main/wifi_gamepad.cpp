@@ -49,6 +49,15 @@ int  gLogHead  = 0;
 int  gLogTail  = 0;
 int  gLogCount = 0;
 
+WifiParamGetFn    gOnParamGet    = nullptr;
+WifiParamSetFn    gOnParamSet    = nullptr;
+WifiParamActionFn gOnParamAction = nullptr;
+
+// Static HTTP JSON scratch buffers (used exclusively by single-threaded Core 0 httpd task)
+constexpr size_t API_BUF_SIZE = 4096;
+char gApiReqBuf[API_BUF_SIZE];
+char gApiRespBuf[API_BUF_SIZE];
+
 static float clampfLocal(float x, float lo, float hi) {
     if (x < lo) return lo;
     if (x > hi) return hi;
@@ -87,6 +96,73 @@ static esp_err_t indexGetHandler(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate");
     return httpd_resp_send(req, kGamepadHtml, HTTPD_RESP_USE_STRLEN);
+}
+
+static bool recvBodyString(httpd_req_t *req, char *dst, size_t dstSize) {
+    size_t total = req->content_len;
+    if (total == 0 || total >= dstSize) return false;
+    size_t got = 0;
+    while (got < total) {
+        int r = httpd_req_recv(req, dst + got, total - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    dst[got] = '\0';
+    return true;
+}
+
+static esp_err_t paramsGetHandler(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (!gOnParamGet) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No param handler");
+        return ESP_FAIL;
+    }
+    int n = gOnParamGet(gApiRespBuf, sizeof(gApiRespBuf));
+    if (n <= 0) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Format error");
+        return ESP_FAIL;
+    }
+    return httpd_resp_send(req, gApiRespBuf, n);
+}
+
+static esp_err_t paramsPostHandler(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (!gOnParamSet) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No param handler");
+        return ESP_FAIL;
+    }
+    if (!recvBodyString(req, gApiReqBuf, sizeof(gApiReqBuf))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body");
+        return ESP_FAIL;
+    }
+    int n = gOnParamSet(gApiReqBuf, gApiRespBuf, sizeof(gApiRespBuf));
+    if (n <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Rejected params");
+        return ESP_FAIL;
+    }
+    return httpd_resp_send(req, gApiRespBuf, n);
+}
+
+static esp_err_t actionPostHandler(httpd_req_t *req) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (!gOnParamAction) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No action handler");
+        return ESP_FAIL;
+    }
+    if (!recvBodyString(req, gApiReqBuf, sizeof(gApiReqBuf))) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid body");
+        return ESP_FAIL;
+    }
+    int n = gOnParamAction(gApiReqBuf, gApiRespBuf, sizeof(gApiRespBuf));
+    if (n <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unknown action");
+        return ESP_FAIL;
+    }
+    return httpd_resp_send(req, gApiRespBuf, n);
 }
 
 static esp_err_t redirect404Handler(httpd_req_t *req, httpd_err_code_t err) {
@@ -218,6 +294,12 @@ static void sendTelemetryWork(void *arg) {
 
 } // namespace
 
+void wifiGamepadSetParamHooks(WifiParamGetFn onGet, WifiParamSetFn onSet, WifiParamActionFn onAction) {
+    gOnParamGet    = onGet;
+    gOnParamSet    = onSet;
+    gOnParamAction = onAction;
+}
+
 bool wifiGamepadBegin() {
     WiFi.persistent(false);
     WiFi.mode(WIFI_AP);
@@ -233,7 +315,8 @@ bool wifiGamepadBegin() {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.core_id           = 0;     // Isolate HTTP/WS on Core 0 (controlTask owns Core 1)
     config.task_priority     = 4;
-    config.stack_size        = 6144;
+    config.stack_size        = 8192;
+    config.max_uri_handlers  = 12;
     config.max_open_sockets  = 6;
     config.lru_purge_enable  = true;
     config.recv_wait_timeout = 3;
@@ -257,6 +340,24 @@ bool wifiGamepadBegin() {
     wsUri.handler      = wsHandler;
     wsUri.is_websocket = true;
     httpd_register_uri_handler(gServer, &wsUri);
+
+    httpd_uri_t paramsGetUri = {};
+    paramsGetUri.uri     = "/api/params";
+    paramsGetUri.method  = HTTP_GET;
+    paramsGetUri.handler = paramsGetHandler;
+    httpd_register_uri_handler(gServer, &paramsGetUri);
+
+    httpd_uri_t paramsPostUri = {};
+    paramsPostUri.uri     = "/api/params";
+    paramsPostUri.method  = HTTP_POST;
+    paramsPostUri.handler = paramsPostHandler;
+    httpd_register_uri_handler(gServer, &paramsPostUri);
+
+    httpd_uri_t actionPostUri = {};
+    actionPostUri.uri     = "/api/action";
+    actionPostUri.method  = HTTP_POST;
+    actionPostUri.handler = actionPostHandler;
+    httpd_register_uri_handler(gServer, &actionPostUri);
 
     httpd_register_err_handler(gServer, HTTPD_404_NOT_FOUND, redirect404Handler);
 

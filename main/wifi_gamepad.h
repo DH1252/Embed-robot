@@ -4,6 +4,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// Callback signatures for live parameter HTTP API (executed on Core 0 HTTP task).
+// Each returns bytes written to outJson (>0 on success, <=0 on error).
+using WifiParamGetFn    = int (*)(char *outJson, size_t outSize);
+using WifiParamSetFn    = int (*)(const char *inJson, char *outJson, size_t outSize);
+using WifiParamActionFn = int (*)(const char *action, char *outJson, size_t outSize);
+
+// Registers Core 0 HTTP handlers for /api/params (GET/POST) and /api/action (POST).
+void wifiGamepadSetParamHooks(WifiParamGetFn onGet, WifiParamSetFn onSet, WifiParamActionFn onAction);
+
 // Starts the dedicated Wi-Fi SoftAP ("BalanceBot" / "12345678" at http://192.168.4.1)
 // and ESP-IDF WebSocket HTTP server pinned to Core 0 (zero Core 1 control jitter).
 bool wifiGamepadBegin();

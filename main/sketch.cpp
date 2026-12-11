@@ -9,6 +9,8 @@
 #include "driver/gpio.h"
 #include "driver/pulse_cnt.h"
 #include "esp_dsp.h"
+#include "freertos/semphr.h"
+#include "robot_params.h"
 #include "soc/soc_caps.h"
 #include "wifi_gamepad.h"
 
@@ -191,16 +193,14 @@ constexpr float MAX_YAW_VOLTS      = 3.50f;
 constexpr float MAX_YAW_INT_RAD    = 1.50f;    // Active-turn yaw PI anti-windup clamp (rad)
 constexpr float MAX_YAW_HOLD_INT   = 0.80f;    // Heading-lock integral anti-windup clamp (rad*s -> up to 2.8 V trim)
 constexpr float YAW_RAD_PER_TICK_DIFF = METERS_PER_TICK / (2.0f * (float)HALF_TRACK);
-constexpr float YAW_KF_Q_ANGLE     = 1.0e-5f;  // Yaw angle process noise (rad^2/s)
-constexpr float YAW_KF_Q_BIAS      = 1.0e-5f;  // Live Z-gyro bias drift tracking (rad^2/s^3)
-constexpr float YAW_KF_R_BASE      = 0.02f;    // Standstill encoder heading variance (rad^2, backlash-smooth)
-constexpr float YAW_KF_R_DYN       = 2.0f;     // Dynamic variance inflation during standstill rocking
-constexpr float YAW_ENC_VEL_MAX    = 0.12f;    // Max |vel| (m/s) for standstill encoder yaw fusion
-constexpr float YAW_ENC_ACC_MAX    = 2.5f;     // Max |aAxle| (m/s^2) for standstill encoder yaw fusion
-constexpr float YAW_ENC_UNLOCK_VEL = 0.22f;    // Unlock encoder anchor on hard shove (wheel-skid guard)
-constexpr float YAW_ENC_UNLOCK_ACC = 4.0f;     // Unlock encoder anchor on hard acceleration impact
-constexpr float YAW_ENC_LOCK_RATE  = 0.10f;    // Lock encoder anchor once turn brake settles (< ~5.7 deg/s)
-constexpr int   YAW_ENC_LOCK_FALLBACK_TICKS = 160; // 0.40 s failsafe lock if large gyro bias prevents settling
+constexpr float YAW_KF_Q_BIAS      = 1.0e-8f;  // Ultra-slow Z-gyro bias drift variance (rad^2/s^3)
+constexpr float YAW_ZUPT_R_RATE    = 0.04f;    // ZUPT stationary Z-gyro rate variance (rad^2/s^2)
+constexpr int   YAW_ZUPT_TICKS     = 80;       // 0.20 s at 400 Hz of dead-still encoders before ZUPT bias update
+constexpr float YAW_ZUPT_THETADOT_MAX = 0.06f; // Max |thetaDot| (rad/s) for ZUPT bias update
+constexpr float YAW_ZUPT_GYRO_MAX  = 0.06f;    // Max |gyrY - bias| (rad/s) for ZUPT bias update
+constexpr float YAW_ENC_RATE_WEIGHT = 0.85f;   // Max encoder-delta fusion weight at calm standstill (0 = pure gyro)
+constexpr float YAW_ENC_VEL_MAX    = 0.15f;    // Smooth fade-out ceiling on |vel| (m/s) for encoder-delta fusion
+constexpr float YAW_ENC_THETADOT_MAX = 0.80f;  // Smooth fade-out ceiling on |thetaDot| (rad/s) for encoder-delta fusion
 
 constexpr int   PWM_FREQ_HZ        = 25000;
 constexpr int   PWM_RES_BITS       = 10;
@@ -224,8 +224,9 @@ static inline float wrapPi(float a) {
     return a;
 }
 
-static inline float tiltPosWeight(float absTheta) {
-    return clampf((TILT_PRIO_FULL_RAD - absTheta) / (TILT_PRIO_FULL_RAD - TILT_PRIO_START_RAD), 0.0f, 1.0f);
+static inline float tiltPosWeight(float absTheta, float prioStartRad, float prioFullRad) {
+    float span = fmaxf(0.01f, prioFullRad - prioStartRad);
+    return clampf((prioFullRad - absTheta) / span, 0.0f, 1.0f);
 }
 
 struct ImuSample {
@@ -241,14 +242,33 @@ struct ControlCmd {
 };
 
 struct Telemetry {
-    float theta  = 0.0f;
-    float pos    = 0.0f;
-    float vel    = 0.0f;
-    float posInt = 0.0f;
-    float u      = 0.0f;
-    float yaw    = 0.0f;
-    float uYaw   = 0.0f;
-    float leak   = GYRO_Z_TO_Y_LEAK_INIT;
+    float theta     = 0.0f;
+    float pos       = 0.0f;
+    float vel       = 0.0f;
+    float posInt    = 0.0f;
+    float u         = 0.0f;
+    float yaw       = 0.0f;
+    float uYaw      = 0.0f;
+    float leak      = GYRO_Z_TO_Y_LEAK_INIT;
+    float yawBias   = 0.0f;
+    float pitchBias = 0.0f;
+};
+
+struct RuntimeConfig {
+    RobotParams params;
+    alignas(16) float K_lqi[LQI_STATES] = {0};
+    alignas(16) float coefAcc[5]        = {0};
+    alignas(16) float coefGyr[5]        = {0};
+    float metersPerTick     = METERS_PER_TICK;
+    float yawRadPerTickDiff = YAW_RAD_PER_TICK_DIFF;
+    float thetaOffsetRad    = THETA_OFFSET_RAD;
+    float tiltCutoffRad     = TILT_CUTOFF_RAD;
+    float reengageTiltRad   = REENGAGE_TILT_RAD;
+    float tiltPrioStartRad  = TILT_PRIO_START_RAD;
+    float tiltPrioFullRad   = TILT_PRIO_FULL_RAD;
+    uint32_t rev        = 0;
+    uint32_t leakResetC = 0;
+    uint32_t zeroYawC   = 0;
 };
 
 // ==================== INLINE FPU KALMAN FILTERS ====================
@@ -260,6 +280,7 @@ struct AttitudeKalman {
     float P00 = 1e-4f, P01 = 0.0f, P02 = 0.0f;
     float P11 = 1e-6f, P12 = 0.0f, P22 = ATT_KF_P_LEAK_INIT;
     float Q_angle = 5e-5f, Q_bias = 1e-7f, Q_leak = ATT_KF_Q_LEAK, R_measure = ATT_KF_R_BASE;
+    float maxLeak = MAX_GYRO_LEAK, leakYawMin = ATT_KF_LEAK_YAW_MIN;
 
     float update(float accelAngle, float gyroPitch, float yawRate, float dt,
                  float rMeas = ATT_KF_R_BASE, bool adaptLeak = false) {
@@ -284,7 +305,7 @@ struct AttitudeKalman {
         float p11 = P11 + Q_bias * dt;
         float p12 = P12;
         float p22 = P22;
-        if (adaptLeak && fabsf(yawRate) > ATT_KF_LEAK_YAW_MIN) {
+        if (adaptLeak && fabsf(yawRate) > leakYawMin) {
             p22 = fminf(ATT_KF_P_LEAK_MAX, p22 + Q_leak * dt);
         }
 
@@ -303,7 +324,7 @@ struct AttitudeKalman {
         while (angle < -(float)M_PI) angle += 2.0f * (float)M_PI;
         bias  += K1 * y;
         if (adaptLeak) {
-            leak = clampf(leak + K2 * y, -MAX_GYRO_LEAK, MAX_GYRO_LEAK);
+            leak = clampf(leak + K2 * y, -maxLeak, maxLeak);
         }
 
         // Exact Joseph-form symmetric covariance update for H = [1, 0, 0]
@@ -318,20 +339,19 @@ struct AttitudeKalman {
     }
 };
 
-// 2-state Yaw KF: x = [yawAngle, yawGyroBias]
-// Predicts at 800 Hz from Z-gyro; anchors to cumulative differential encoder heading
-// at 400 Hz during standstill holding mode (zero drift + live Z-gyro bias learning).
+// Yaw estimator: 800 Hz Z-gyro predict + 400 Hz smooth encoder-delta fusion (no hard lock/unlock)
+// + strict ZUPT-only Z-gyro bias tracking (never adapts bias during standstill rocking).
 struct YawKalman {
-    float angle = 0.0f, bias = 0.0f;
-    float P00 = 1e-4f, P01 = 0.0f, P11 = 2e-4f;
-    float Q_angle = YAW_KF_Q_ANGLE, Q_bias = YAW_KF_Q_BIAS;
+    float angle  = 0.0f;
+    float bias   = 0.0f;
+    float P_bias = 1e-5f;
+    float Q_bias = YAW_KF_Q_BIAS;
+    float R_zupt = YAW_ZUPT_R_RATE;
 
-    void reset(float initAngle, float initBias, bool keepP11 = false) {
+    void reset(float initAngle, float initBias, bool keepPBias = false) {
         angle = initAngle;
         bias  = initBias;
-        P00   = 1e-4f;
-        P01   = 0.0f;
-        P11   = keepP11 ? fmaxf(P11, 1e-4f) : 2e-4f;
+        if (!keepPBias) P_bias = 1e-5f;
     }
 
     float predict(float gyroYaw, float dt) {
@@ -339,27 +359,23 @@ struct YawKalman {
         return angle;
     }
 
-    float update(float encYaw, float dt, float rMeas = YAW_KF_R_BASE) {
-        float fp00 = P00 - dt * P01;
-        float fp01 = P01 - dt * P11;
-        float p00  = fp00 - dt * fp01 + Q_angle * dt;
-        float p01  = fp01;
-        float p11  = P11 + Q_bias * dt;
-
-        float invS = 1.0f / (p00 + rMeas);
-        float K0   = p00 * invS;
-        float K1   = p01 * invS;
-        float y    = wrapPi(encYaw - angle);
-
-        angle = wrapPi(angle + K0 * y);
-        bias  = clampf(bias + K1 * y, -0.5f, 0.5f);
-
-        // Exact Joseph-form symmetric covariance update for H = [1, 0]
-        float omk0 = 1.0f - K0;
-        P00 = fmaxf(1e-12f, omk0 * omk0 * p00 + K0 * K0 * rMeas);
-        P01 = omk0 * p01;
-        P11 = clampf(p11 - K1 * p01, 1e-12f, 1e-3f);
+    float fuseEncoderDelta(float dEncYaw, float dGyroYaw, float weight) {
+        if (weight > 0.0f) {
+            angle = wrapPi(angle + weight * (dEncYaw - dGyroYaw));
+        }
         return angle;
+    }
+
+    void stepBiasCov(float dt) {
+        P_bias = fminf(1e-3f, P_bias + Q_bias * dt);
+    }
+
+    void updateBiasZupt(float gyroYaw, float dt) {
+        stepBiasCov(dt);
+        float invS = 1.0f / (P_bias + R_zupt);
+        float Kb   = P_bias * invS;
+        bias   = clampf(bias + Kb * (gyroYaw - bias), -0.5f, 0.5f);
+        P_bias = clampf((1.0f - Kb) * P_bias, 1e-10f, 1e-3f);
     }
 };
 
@@ -400,8 +416,6 @@ struct VelocityKalman {
 };
 
 // ==================== GLOBALS ====================
-alignas(16) float K_lqi[LQI_STATES] = {0};
-alignas(16) float coefAcc[5], coefGyr[5];
 alignas(16) float wAccX[2] = {0}, wAccZ[2] = {0};
 alignas(16) float wGyrP[2] = {0}, wGyrY[2] = {0};
 
@@ -418,18 +432,22 @@ pcnt_unit_handle_t pcntRight = nullptr;
 
 TaskHandle_t ctrlTaskHandle = nullptr;
 
-portMUX_TYPE sharedMux = portMUX_INITIALIZER_UNLOCKED;
-ControlCmd sharedCmd;
-Telemetry  sharedTel;
+portMUX_TYPE      sharedMux   = portMUX_INITIALIZER_UNLOCKED;
+SemaphoreHandle_t gParamMutex = nullptr;
+ControlCmd        sharedCmd;
+Telemetry         sharedTel;
+RuntimeConfig     sharedCfg;
+RuntimeConfig     core0Cfg;
+bool              core0SavedInNvs = false;
 
 volatile float vBatt        = V_BATT_FALLBACK;
 volatile bool  inaOk        = false;
 volatile bool  lowBattFault = false;
 volatile bool  isBalancing  = false;
 
-static inline float safeBatteryVoltage() {
+static inline float safeBatteryVoltage(float floorV) {
     float vb = vBatt;
-    return (vb < V_BATT_SAFE_FLOOR) ? V_BATT_SAFE_FLOOR : vb;
+    return (vb < floorV) ? floorV : vb;
 }
 
 // ==================== INA226 I2C0 DRIVER (RobTillaart/INA226) ====================
@@ -465,23 +483,36 @@ static void matMul5Double(const double A[LQI_STATES][LQI_STATES],
     }
 }
 
-void computeLQI_ESPDSP(float K_out[LQI_STATES]) {
-    double M_eff = M_BODY + 2.0 * M_WHEEL + (2.0 * I_WHEEL) / (R_WHEEL * R_WHEEL);
-    double J_eff = I_BODY + M_BODY * L_COM * L_COM;
-    double det   = M_eff * J_eff - (M_BODY * L_COM) * (M_BODY * L_COM);
+bool computeLQI_ESPDSP(const RobotParams &p, float K_out[LQI_STATES]) {
+    double mBody   = (double)p.m_body;
+    double mWheel  = (double)p.m_wheel;
+    double rWheel  = (double)p.r_wheel;
+    double lCom    = (double)p.l_com;
+    double iBody   = (double)p.i_body;
+    double iWheel  = 0.5 * mWheel * rWheel * rWheel + (double)p.i_rotor_refl;
+    double rMotor  = (double)p.r_motor;
+    double ktMotor = (double)p.kt_motor;
+    double emfFrac = (double)p.emf_comp_frac;
+    float  qDiag[LQI_STATES] = { p.q_pos, p.q_vel, p.q_theta, p.q_theta_dot, p.q_int_pos };
+    float  rWeight = p.r_weight;
 
-    double alpha = (2.0 * KT_MOTOR) / R_MOTOR;
-    double beta  = (2.0 * KT_MOTOR * KT_MOTOR) / R_MOTOR;
-    double betaEff = (1.0 - EMF_COMP_FRAC) * beta; // Decoupled viscous back-EMF for DARE
-    double c_p   = (J_eff / R_WHEEL + M_BODY * L_COM) / det;
-    double c_th  = (M_eff + M_BODY * L_COM / R_WHEEL) / det;
+    double M_eff = mBody + 2.0 * mWheel + (2.0 * iWheel) / (rWheel * rWheel);
+    double J_eff = iBody + mBody * lCom * lCom;
+    double det   = M_eff * J_eff - (mBody * lCom) * (mBody * lCom);
+    if (det <= 1e-12) return false;
+
+    double alpha   = (2.0 * ktMotor) / rMotor;
+    double beta    = (2.0 * ktMotor * ktMotor) / rMotor;
+    double betaEff = (1.0 - emfFrac) * beta; // Decoupled viscous back-EMF for DARE
+    double c_p     = (J_eff / rWheel + mBody * lCom) / det;
+    double c_th    = (M_eff + mBody * lCom / rWheel) / det;
 
     // Augmented state x = [pos, vel, theta, thetaDot, int_pos], d(int_pos)/dt = pos
     double Ac[LQI_STATES][LQI_STATES] = {
         {0.0, 1.0, 0.0, 0.0, 0.0},
-        {0.0, -c_p * betaEff / R_WHEEL, -(M_BODY * L_COM) * (M_BODY * L_COM) * GRAVITY / det,  c_p * betaEff, 0.0},
+        {0.0, -c_p * betaEff / rWheel, -(mBody * lCom) * (mBody * lCom) * GRAVITY / det,  c_p * betaEff, 0.0},
         {0.0, 0.0, 0.0, 1.0, 0.0},
-        {0.0,  c_th * betaEff / R_WHEEL, M_eff * M_BODY * GRAVITY * L_COM / det,              -c_th * betaEff, 0.0},
+        {0.0,  c_th * betaEff / rWheel, M_eff * mBody * GRAVITY * lCom / det,             -c_th * betaEff, 0.0},
         {1.0, 0.0, 0.0, 0.0, 0.0}
     };
     double Bc[LQI_STATES] = { 0.0, c_p * alpha, 0.0, -c_th * alpha, 0.0 };
@@ -519,7 +550,7 @@ void computeLQI_ESPDSP(float K_out[LQI_STATES]) {
             bd += B_acc[i][j] * Bc[j];
         }
         Bd[i] = (float)bd;
-        P[i * LQI_STATES + i] = Q_DIAG[i];
+        P[i * LQI_STATES + i] = qDiag[i];
     }
 
     for (int iter = 0; iter < 6000; ++iter) {
@@ -527,7 +558,9 @@ void computeLQI_ESPDSP(float K_out[LQI_STATES]) {
 
         float bt_pb = 0.0f;
         dsps_dotprod_f32(Bd, PB, &bt_pb, LQI_STATES);
-        float invS = 1.0f / (R_WEIGHT + bt_pb);
+        float denom = rWeight + bt_pb;
+        if (!isfinite(denom) || denom <= 1e-9f) return false;
+        float invS = 1.0f / denom;
 
         dspm_mult_f32(P, Ad, PA, LQI_STATES, LQI_STATES, LQI_STATES);
         dspm_mult_f32(AdT, PA, AtPA, LQI_STATES, LQI_STATES, LQI_STATES);
@@ -541,7 +574,7 @@ void computeLQI_ESPDSP(float K_out[LQI_STATES]) {
         float maxDiff = 0.0f, maxVal = 1.0f;
         for (int i = 0; i < LQI_STATES; ++i) {
             for (int j = i; j < LQI_STATES; ++j) {
-                float q_ij = (i == j) ? Q_DIAG[i] : 0.0f;
+                float q_ij = (i == j) ? qDiag[i] : 0.0f;
                 float v1   = q_ij + AtPA[i * LQI_STATES + j] - Kterm[i * LQI_STATES + j];
                 float v2   = q_ij + AtPA[j * LQI_STATES + i] - Kterm[j * LQI_STATES + i];
                 float sym  = 0.5f * (v1 + v2);
@@ -557,10 +590,142 @@ void computeLQI_ESPDSP(float K_out[LQI_STATES]) {
         if (maxDiff < 1e-5f * maxVal) break;
     }
 
-    for (int i = 0; i < LQI_STATES; ++i) K_out[i] = K[i];
-    // Fold inner partial back-EMF loop u_emf = EMF_COMP_FRAC * (KT/r * v - KT * thetaDot) into u = -K_out * x
-    K_out[1] -= (float)(EMF_COMP_FRAC * (KT_MOTOR / R_WHEEL));
-    K_out[3] += (float)(EMF_COMP_FRAC * KT_MOTOR);
+    for (int i = 0; i < LQI_STATES; ++i) {
+        if (!isfinite(K[i])) return false;
+        K_out[i] = K[i];
+    }
+    // Fold inner partial back-EMF loop u_emf = emfFrac * (KT/r * v - KT * thetaDot) into u = -K_out * x
+    K_out[1] -= (float)(emfFrac * (ktMotor / rWheel));
+    K_out[3] += (float)(emfFrac * ktMotor);
+    return isfinite(K_out[1]) && isfinite(K_out[3]);
+}
+
+static bool buildAndPublishConfig(const RobotParams &nextParams, bool recomputeLqi,
+                                  bool recomputeLpf, bool triggerLeakReset, bool triggerZeroYaw) {
+    RuntimeConfig next = core0Cfg;
+    next.params = nextParams;
+    robotParamsSanitize(next.params);
+
+    if (recomputeLqi) {
+        alignas(16) float newK[LQI_STATES] = {0};
+        if (!computeLQI_ESPDSP(next.params, newK)) return false;
+        for (int i = 0; i < LQI_STATES; ++i) next.K_lqi[i] = newK[i];
+    }
+    if (recomputeLpf) {
+        dsps_biquad_gen_lpf_f32(next.coefAcc, next.params.acc_lpf_hz / FS_IMU, BUTTERWORTH_Q);
+        dsps_biquad_gen_lpf_f32(next.coefGyr, next.params.gyr_lpf_hz / FS_IMU, BUTTERWORTH_Q);
+    }
+
+    constexpr float D2R = (float)M_PI / 180.0f;
+    next.metersPerTick     = (2.0f * (float)M_PI * next.params.r_wheel) / next.params.cpr_wheel;
+    next.yawRadPerTickDiff = next.metersPerTick / (2.0f * next.params.half_track);
+    next.thetaOffsetRad    = next.params.theta_offset_deg * D2R;
+    next.tiltCutoffRad     = next.params.tilt_cutoff_deg * D2R;
+    next.reengageTiltRad   = next.params.reengage_tilt_deg * D2R;
+    next.tiltPrioStartRad  = next.params.tilt_prio_start_deg * D2R;
+    next.tiltPrioFullRad   = next.params.tilt_prio_full_deg * D2R;
+
+    next.rev = core0Cfg.rev + 1;
+    if (triggerLeakReset) next.leakResetC = core0Cfg.leakResetC + 1;
+    if (triggerZeroYaw)   next.zeroYawC   = core0Cfg.zeroYawC + 1;
+
+    core0Cfg = next;
+    portENTER_CRITICAL(&sharedMux);
+    sharedCfg = next;
+    portEXIT_CRITICAL(&sharedMux);
+
+    if (!inaOk) {
+        vBatt = next.params.v_batt_fallback;
+    } else if (lowBattFault && vBatt > next.params.v_batt_cutoff + 0.1f) {
+        lowBattFault = false;
+    }
+    return true;
+}
+
+static int formatCore0ParamsJsonLocked(char *outJson, size_t outSize) {
+    portENTER_CRITICAL(&sharedMux);
+    Telemetry tel = sharedTel;
+    portEXIT_CRITICAL(&sharedMux);
+    return robotParamsFormatJson(core0Cfg.params, core0Cfg.K_lqi,
+                                 tel.leak, tel.yawBias, tel.pitchBias,
+                                 core0SavedInNvs, outJson, outSize);
+}
+
+static int onWebGetParams(char *outJson, size_t outSize) {
+    if (!gParamMutex || xSemaphoreTake(gParamMutex, pdMS_TO_TICKS(500)) != pdTRUE) return -1;
+    int n = formatCore0ParamsJsonLocked(outJson, outSize);
+    xSemaphoreGive(gParamMutex);
+    return n;
+}
+
+static int onWebSetParams(const char *inJson, char *outJson, size_t outSize) {
+    if (!gParamMutex || xSemaphoreTake(gParamMutex, pdMS_TO_TICKS(500)) != pdTRUE) return -1;
+    RobotParams next = core0Cfg.params;
+    ParamPatchResult patch = robotParamsApplyJson(next, inJson);
+    bool ok = true;
+    if (patch.updatedCount > 0) {
+        ok = buildAndPublishConfig(next, patch.needsLqi, patch.needsLpf, patch.leakReset, false);
+        if (ok) {
+            core0SavedInNvs = false;
+            logPrintf("[CFG] Applied %d param(s)%s%s -> K=[%.2f,%.2f,%.2f,%.2f,%.2f]\n",
+                      patch.updatedCount,
+                      patch.needsLqi ? " [LQI]" : "",
+                      patch.needsLpf ? " [LPF]" : "",
+                      core0Cfg.K_lqi[0], core0Cfg.K_lqi[1], core0Cfg.K_lqi[2],
+                      core0Cfg.K_lqi[3], core0Cfg.K_lqi[4]);
+        }
+    }
+    int n = ok ? formatCore0ParamsJsonLocked(outJson, outSize) : -1;
+    xSemaphoreGive(gParamMutex);
+    return n;
+}
+
+static int onWebAction(const char *action, char *outJson, size_t outSize) {
+    if (!action || !gParamMutex || xSemaphoreTake(gParamMutex, pdMS_TO_TICKS(500)) != pdTRUE) return -1;
+    bool ok = true;
+    if (strstr(action, "save")) {
+        ok = robotParamsSaveNvs(core0Cfg.params);
+        if (ok) {
+            core0SavedInNvs = true;
+            logPrintln("[CFG] Saved parameters to NVS flash.");
+        }
+    } else if (strstr(action, "reset_leak")) {
+        ok = buildAndPublishConfig(core0Cfg.params, false, false, true, false);
+        if (ok) logPrintln("[CFG] Reset Attitude KF leak to gyro_leak_init.");
+    } else if (strstr(action, "zero_yaw")) {
+        ok = buildAndPublishConfig(core0Cfg.params, false, false, false, true);
+        if (ok) logPrintln("[CFG] Zeroed yaw heading reference.");
+    } else if (strstr(action, "preset_standstill")) {
+        RobotParams next = core0Cfg.params;
+        robotParamsApplyPresetStandstill(next);
+        ok = buildAndPublishConfig(next, true, false, false, false);
+        if (ok) {
+            core0SavedInNvs = false;
+            logPrintln("[CFG] Loaded STANDSTILL LQI preset.");
+        }
+    } else if (strstr(action, "preset_balanced")) {
+        RobotParams next = core0Cfg.params;
+        robotParamsApplyPresetBalanced(next);
+        ok = buildAndPublishConfig(next, true, false, false, false);
+        if (ok) {
+            core0SavedInNvs = false;
+            logPrintln("[CFG] Loaded BALANCED LQI preset.");
+        }
+    } else if (strstr(action, "reset")) {
+        RobotParams def;
+        robotParamsSetDefaults(def);
+        robotParamsClearNvs();
+        ok = buildAndPublishConfig(def, true, true, true, false);
+        if (ok) {
+            core0SavedInNvs = false;
+            logPrintln("[CFG] Restored factory default parameters & cleared NVS.");
+        }
+    } else {
+        ok = false;
+    }
+    int n = ok ? formatCore0ParamsJsonLocked(outJson, outSize) : -1;
+    xSemaphoreGive(gParamMutex);
+    return n;
 }
 
 // ==================== BMI160 I2C1 DRIVER (800 HZ ODR, Bosch BMI160_SensorAPI) ====================
@@ -634,7 +799,7 @@ bool initBMI160() {
     return (bmi160_set_int_config(&intCfg, &bmi160Dev) == BMI160_OK);
 }
 
-static bool readFilteredIMU(ImuSample &out) {
+static bool readFilteredIMU(ImuSample &out, float cAcc[5], float cGyr[5]) {
     struct bmi160_sensor_data accel = {}, gyro = {};
     if (bmi160_get_sensor_data(BMI160_ACCEL_SEL | BMI160_GYRO_SEL, &accel, &gyro, &bmi160Dev) != BMI160_OK) {
         return false;
@@ -650,14 +815,14 @@ static bool readFilteredIMU(ImuSample &out) {
     float inAccX = IMU_XY_SIGN * (float)accel.x;
     float inAccZ = (float)accel.z;
 
-    dsps_biquad_f32(&inGyrP, &out.gyrP, 1, coefGyr, wGyrP);
-    dsps_biquad_f32(&inGyrY, &out.gyrY, 1, coefGyr, wGyrY);
-    dsps_biquad_f32(&inAccX, &out.accX, 1, coefAcc, wAccX);
-    dsps_biquad_f32(&inAccZ, &out.accZ, 1, coefAcc, wAccZ);
+    dsps_biquad_f32(&inGyrP, &out.gyrP, 1, cGyr, wGyrP);
+    dsps_biquad_f32(&inGyrY, &out.gyrY, 1, cGyr, wGyrY);
+    dsps_biquad_f32(&inAccX, &out.accX, 1, cAcc, wAccX);
+    dsps_biquad_f32(&inAccZ, &out.accZ, 1, cAcc, wAccZ);
     return true;
 }
 
-static void calibrateIMU() {
+static void calibrateIMU(RuntimeConfig &cfg) {
     // Prime biquad delay lines and estimate stationary gyro biases + initial pitch (~1 s at 800 Hz).
     // Retry automatically if the robot is bumped/moved during calibration so bias is never corrupted.
     constexpr int   CAL_SAMPLES     = 800;
@@ -673,11 +838,11 @@ static void calibrateIMU() {
 
         for (int i = 0; i < CAL_SAMPLES; ++i) {
             ImuSample s = {};
-            if (readFilteredIMU(s) && i >= PRIME_SKIP) {
+            if (readFilteredIMU(s, cfg.coefAcc, cfg.coefGyr) && i >= PRIME_SKIP) {
                 sumGyrP     += (double)s.gyrP;
                 sumGyrY     += (double)s.gyrY;
                 // Right-handed BMI160 (+X fwd, +Y left, +Z up): +pitch gives +gyrY and -accX
-                sumAccAngle += atan2(-(double)s.accX, (double)s.accZ) - THETA_OFFSET_RAD;
+                sumAccAngle += atan2(-(double)s.accX, (double)s.accZ) - (double)cfg.thetaOffsetRad;
                 if (s.gyrP < minP) minP = s.gyrP;
                 if (s.gyrP > maxP) maxP = s.gyrP;
                 if (s.gyrY < minY) minY = s.gyrY;
@@ -690,6 +855,7 @@ static void calibrateIMU() {
         if (count > 0) {
             attKF.bias  = (float)(sumGyrP / count);
             attKF.angle = (float)(sumAccAngle / count);
+            attKF.leak  = cfg.params.gyro_leak_init;
             yawGyroBias = (float)(sumGyrY / count);
             yawKF.reset(0.0f, yawGyroBias);
             if ((maxP - minP) <= MAX_STILL_P2P && (maxY - minY) <= MAX_STILL_P2P) {
@@ -775,10 +941,11 @@ static void initMotors() {
     ledcWrite(PIN_PWMB, 0);
 }
 
-static void driveMotor(const MotorChannel &ch, float voltage, float vb) {
+static void driveMotor(const MotorChannel &ch, float voltage, float vb,
+                       float deadbandDuty, float uDeadbandMin) {
     float v    = voltage * (float)ch.sign;
     float absV = fabsf(v);
-    float bias = DEADBAND_DUTY * clampf(absV / U_DEADBAND_MIN, 0.0f, 1.0f);
+    float bias = deadbandDuty * clampf(absV / uDeadbandMin, 0.0f, 1.0f);
     float duty = clampf((absV / vb) + bias, 0.0f, 1.0f);
 
     if (v >= 0.0f) {
@@ -809,77 +976,127 @@ void IRAM_ATTR imuDrdyISR() {
 }
 
 void controlTask(void*) {
-    int64_t totalTicksL = 0, totalTicksR = 0, yawEncRefTicksDiff = 0;
+    int64_t totalTicksL = 0, totalTicksR = 0;
     float vRef = 0.0f, pRef = 0.0f, posInt = 0.0f, yawInt = 0.0f, prevCmdYaw = 0.0f;
-    float yawHoldInt = 0.0f, yawAngle = 0.0f, yawRef = 0.0f, yawRateEnc = 0.0f, yawEncLockAngle = 0.0f;
+    float yawHoldInt = 0.0f, yawAngle = 0.0f, yawRef = 0.0f, yawGyroStep = 0.0f;
     float prevVel = 0.0f, aAxle = 0.0f, settlePeakV = 0.0f;
-    bool wasDriving = false, yawEncLocked = false;
-    int settleTicks = 0, yawUnlockTicks = 0;
+    bool wasDriving = false;
+    int settleTicks = 0, yawZuptTicks = 0;
     uint8_t decim = 0;
     int lowZTicks = 0;
     int imuFailCount = 0;
     const float dtCtrl = (float)TS_CTRL;
-    const float maxDv  = MAX_ACCEL_MPS2 * dtCtrl;
     alignas(16) float err[LQI_STATES] = {0};
+
+    RuntimeConfig cfg;
+    uint32_t lastLeakResetC = 0;
+    uint32_t lastZeroYawC   = 0;
+
+    auto syncConfig = [&]() {
+        portENTER_CRITICAL(&sharedMux);
+        bool changed = (sharedCfg.rev != cfg.rev);
+        if (changed) cfg = sharedCfg;
+        portEXIT_CRITICAL(&sharedMux);
+        if (!changed) return;
+
+        const RobotParams &p = cfg.params;
+        attKF.Q_angle    = p.att_q_angle;
+        attKF.Q_bias     = p.att_q_bias;
+        attKF.Q_leak     = p.att_q_leak;
+        attKF.R_measure  = p.att_r_base;
+        attKF.maxLeak    = p.max_gyro_leak;
+        attKF.leakYawMin = p.att_leak_yaw_min;
+        attKF.leak       = clampf(attKF.leak, -p.max_gyro_leak, p.max_gyro_leak);
+
+        yawKF.Q_bias     = p.yaw_kf_q_bias;
+        yawKF.R_zupt     = p.yaw_zupt_r_rate;
+
+        velKF.Q_pos      = p.vel_q_pos;
+        velKF.Q_vel      = p.vel_q_vel;
+        velKF.R_pos      = p.vel_r_pos;
+
+        if (cfg.leakResetC != lastLeakResetC) {
+            lastLeakResetC = cfg.leakResetC;
+            attKF.leak = clampf(p.gyro_leak_init, -p.max_gyro_leak, p.max_gyro_leak);
+            attKF.P02  = 0.0f;
+            attKF.P12  = 0.0f;
+            attKF.P22  = ATT_KF_P_LEAK_INIT;
+        }
+        if (cfg.zeroYawC != lastZeroYawC) {
+            lastZeroYawC = cfg.zeroYawC;
+            yawKF.reset(0.0f, yawKF.bias, true);
+            yawAngle    = 0.0f;
+            yawRef      = 0.0f;
+            yawInt      = 0.0f;
+            yawHoldInt  = 0.0f;
+            yawGyroStep = 0.0f;
+        }
+    };
+    syncConfig();
 
     auto disarm = [&](float initPos) {
         stopMotors();
         isBalancing = false;
-        totalTicksL = totalTicksR = yawEncRefTicksDiff = 0;
+        totalTicksL = totalTicksR = 0;
         vRef = pRef = posInt = yawInt = prevCmdYaw = 0.0f;
-        yawHoldInt = yawAngle = yawRef = yawRateEnc = yawEncLockAngle = 0.0f;
+        yawHoldInt = yawAngle = yawRef = yawGyroStep = 0.0f;
         yawKF.reset(0.0f, yawKF.bias, true);
         prevVel = aAxle = settlePeakV = 0.0f;
-        wasDriving = yawEncLocked = false;
-        settleTicks = yawUnlockTicks = 0;
+        wasDriving = false;
+        settleTicks = yawZuptTicks = 0;
         velKF.reset(initPos);
     };
 
     while (true) {
-        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IMU_DRDY_TIMEOUT_MS)) == 0) {
+        const RobotParams &p = cfg.params;
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((uint32_t)p.imu_drdy_timeout_ms)) == 0) {
             // Failsafe: stop motors if IMU DRDY interrupt stops arriving; clear any unread DRDY latch
-            disarm((float)R_WHEEL * attKF.angle);
+            disarm(p.r_wheel * attKF.angle);
             ImuSample dummy = {};
-            readFilteredIMU(dummy);
+            readFilteredIMU(dummy, cfg.coefAcc, cfg.coefGyr);
+            syncConfig();
             continue;
         }
 
         // 1. 800 Hz BMI160 I2C1 burst read + Butterworth biquads
         ImuSample imu = {};
-        if (!readFilteredIMU(imu)) {
-            if (++imuFailCount >= IMU_MAX_CONSEC_FAILS) {
-                disarm((float)R_WHEEL * attKF.angle);
+        if (!readFilteredIMU(imu, cfg.coefAcc, cfg.coefGyr)) {
+            if (++imuFailCount >= p.imu_max_fails) {
+                disarm(p.r_wheel * attKF.angle);
             }
             continue;
         }
         imuFailCount = 0;
 
-        // 2. 800 Hz 3-state Attitude Kalman (real-time gyro Z->Y leak learning) + 2-state Yaw KF predict
+        // 2. 800 Hz 3-state Attitude Kalman (real-time gyro Z->Y leak learning) + Yaw predict
         float yawRate = imu.gyrY - yawKF.bias;
         if (isBalancing) {
-            yawAngle = yawKF.predict(imu.gyrY, DT_IMU);
+            yawGyroStep += yawRate * DT_IMU;
+            yawAngle     = yawKF.predict(imu.gyrY, DT_IMU);
         }
 
         // Subtract encoder-derived axle acceleration from proper gravity and inflate R during accel/impacts
         float axGrav = imu.accX;
         float azGrav = imu.accZ;
-        float rMeas  = ATT_KF_R_BASE;
+        float rMeas  = p.att_r_base;
         if (isBalancing) {
-            float aUse   = clampf(aAxle, -A_AXLE_MAX_MPS2, A_AXLE_MAX_MPS2);
+            float aUse   = clampf(aAxle, -p.a_axle_max, p.a_axle_max);
             float aLsb   = aUse * ACC_MPS2_TO_LSB;
             axGrav      -= aLsb * cosf(attKF.angle);
             azGrav      -= aLsb * sinf(attKF.angle);
             float accMagErr = fabsf(hypotf(imu.accX, imu.accZ) * ACC_LSB_TO_MPS2 - (float)GRAVITY);
-            rMeas = ATT_KF_R_BASE + ATT_KF_R_DYN * (aUse * aUse + accMagErr * accMagErr);
+            rMeas = p.att_r_base + p.att_r_dyn * (aUse * aUse + accMagErr * accMagErr);
         }
-        float accAngle  = atan2f(-axGrav, azGrav) - THETA_OFFSET_RAD;
-        bool  adaptLeak = isBalancing && (fabsf(attKF.angle) < ATT_KF_LEAK_TILT_MAX) && (imu.accZ > 0.80f * ACC_1G_LSB);
+        float accAngle  = atan2f(-axGrav, azGrav) - cfg.thetaOffsetRad;
+        bool  adaptLeak = isBalancing && (fabsf(attKF.angle) < p.att_leak_tilt_max) && (imu.accZ > 0.80f * ACC_1G_LSB);
         float theta     = attKF.update(accAngle, imu.gyrP, yawRate, DT_IMU, rMeas, adaptLeak);
         float thetaDot  = imu.gyrP - attKF.bias - attKF.leak * yawRate;
 
         // 3. Decimate 2:1 -> 400 Hz PCNT + Velocity Kalman + LQI
         decim ^= 1;
         if (decim) continue;
+
+        syncConfig();
 
         int dL = 0, dR = 0;
         readEncoderDeltas(dL, dR);
@@ -889,13 +1106,32 @@ void controlTask(void*) {
         totalTicksR += (int64_t)dRSigned;
 
         // Convert relative wheel-encoder travel into world axle position (removes chassis-pitch coupling)
-        float encPos = 0.5f * (float)(totalTicksL + totalTicksR) * METERS_PER_TICK;
-        float pos    = encPos + (float)R_WHEEL * theta;
+        float encPos = 0.5f * (float)(totalTicksL + totalTicksR) * cfg.metersPerTick;
+        float pos    = encPos + p.r_wheel * theta;
         float vel    = velKF.update(pos, dtCtrl);
         aAxle        = 0.95f * aAxle + 0.05f * ((vel - prevVel) / dtCtrl);
         prevVel      = vel;
-        float yawRateEncRaw = ((float)(dRSigned - dLSigned) * METERS_PER_TICK) / (2.0f * (float)HALF_TRACK * dtCtrl);
-        yawRateEnc = 0.95f * yawRateEnc + 0.05f * yawRateEncRaw;
+        float dGyroYaw = yawGyroStep;
+        yawGyroStep    = 0.0f;
+
+        // ZUPT-only Z-gyro bias update: adapt bias ONLY when both wheels are dead still for yaw_zupt_ticks
+        bool zuptStill = (dL == 0 && dR == 0 &&
+                          fabsf(thetaDot) < p.yaw_zupt_tdot_max &&
+                          fabsf(imu.gyrY - yawKF.bias) < p.yaw_zupt_gyro_max &&
+                          imu.accZ > 0.80f * ACC_1G_LSB);
+        if (zuptStill) {
+            if (yawZuptTicks < p.yaw_zupt_ticks) ++yawZuptTicks;
+            if (yawZuptTicks >= p.yaw_zupt_ticks) {
+                yawKF.updateBiasZupt(imu.gyrY, dtCtrl);
+                yawGyroBias = yawKF.bias;
+                yawRate     = imu.gyrY - yawKF.bias;
+            } else {
+                yawKF.stepBiasCov(dtCtrl);
+            }
+        } else {
+            yawZuptTicks = 0;
+            yawKF.stepBiasCov(dtCtrl);
+        }
 
         portENTER_CRITICAL(&sharedMux);
         ControlCmd cmd = sharedCmd;
@@ -910,12 +1146,14 @@ void controlTask(void*) {
 
         float uBal = 0.0f;
         float uYaw = 0.0f;
-        if (lowBattFault || fabsf(theta) > TILT_CUTOFF_RAD || lowZTicks >= 20) {
-            disarm((float)R_WHEEL * theta);
+        bool justArmed = false;
+        if (lowBattFault || fabsf(theta) > cfg.tiltCutoffRad || lowZTicks >= 20) {
+            disarm(p.r_wheel * theta);
         } else {
-            if (!isBalancing && fabsf(theta) < REENGAGE_TILT_RAD && imu.accZ > 0.80f * ACC_1G_LSB) {
+            if (!isBalancing && fabsf(theta) < cfg.reengageTiltRad && imu.accZ > 0.80f * ACC_1G_LSB) {
                 digitalWrite(PIN_STBY, HIGH);
                 isBalancing = true;
+                justArmed   = true;
                 vRef   = 0.0f;
                 pRef   = pos;
                 posInt = 0.0f;
@@ -924,11 +1162,7 @@ void controlTask(void*) {
                 yawKF.reset(0.0f, yawKF.bias, true);
                 yawAngle    = 0.0f;
                 yawRef      = 0.0f;
-                yawRateEnc  = 0.0f;
-                yawEncLocked       = false;
-                yawEncRefTicksDiff = 0;
-                yawEncLockAngle    = 0.0f;
-                yawUnlockTicks     = 0;
+                yawGyroStep = 0.0f;
                 wasDriving  = false;
                 settleTicks = 0;
                 settlePeakV = 0.0f;
@@ -936,6 +1170,7 @@ void controlTask(void*) {
                 prevVel     = vel;
             }
             if (isBalancing) {
+                float maxDv = p.max_accel * dtCtrl;
                 vRef += clampf(cmd.vel - vRef, -maxDv, maxDv);
                 if (fabsf(vRef) > 0.005f) {
                     // Pure velocity-tracking while driving (zero position-lag fight, zero posInt windup)
@@ -947,9 +1182,9 @@ void controlTask(void*) {
                     // Track pos while decelerating to halt; anchor immediately if settled or shoved mid-stop
                     ++settleTicks;
                     float absV = fabsf(vel);
-                    if (absV < STOP_SETTLE_VEL_MPS ||
-                        absV > settlePeakV + STOP_SHOVE_DV_MPS ||
-                        settleTicks >= STOP_SETTLE_MAX_TICKS) {
+                    if (absV < p.stop_settle_vel ||
+                        absV > settlePeakV + p.stop_shove_dv ||
+                        settleTicks >= p.stop_settle_ticks) {
                         wasDriving = false;
                     } else {
                         pRef = pos;
@@ -959,10 +1194,10 @@ void controlTask(void*) {
 
                 // Tilt-priority scaling + clamped excess velocity-braking error (full back-EMF preserved)
                 bool  holdingSpot = !wasDriving;
-                float posWeight   = tiltPosWeight(fabsf(theta));
-                float posErr      = clampf(pos - pRef, -MAX_POS_LAG_M, MAX_POS_LAG_M);
+                float posWeight   = tiltPosWeight(fabsf(theta), cfg.tiltPrioStartRad, cfg.tiltPrioFullRad);
+                float posErr      = clampf(pos - pRef, -p.max_pos_lag, p.max_pos_lag);
                 float velErrRaw   = vel - vRef;
-                float velErrFb    = clampf(velErrRaw, -MAX_VEL_FB_MPS, MAX_VEL_FB_MPS);
+                float velErrFb    = clampf(velErrRaw, -p.max_vel_fb, p.max_vel_fb);
                 err[0] = posWeight * posErr;
                 err[1] = velErrFb;
                 err[2] = theta;
@@ -970,62 +1205,44 @@ void controlTask(void*) {
                 err[4] = posWeight * posInt;
 
                 float kx = 0.0f;
-                dsps_dotprod_f32(K_lqi, err, &kx, LQI_STATES);
-                float uEmf = (float)(KT_MOTOR / R_WHEEL) * (vRef + (velErrRaw - velErrFb));
+                dsps_dotprod_f32(cfg.K_lqi, err, &kx, LQI_STATES);
+                float uEmf = (p.kt_motor / p.r_wheel) * (vRef + (velErrRaw - velErrFb));
                 uBal = uEmf - kx;
 
                 // Integrate CoM/slope trim at rest; bleed stale heading-dependent slope trim while driving or turning
-                float vb = safeBatteryVoltage();
+                float vb = safeBatteryVoltage(p.v_batt_safe_floor);
                 bool balSaturated   = (fabsf(uBal) >= vb);
                 bool turningInPlace = (fabsf(cmd.yaw) >= 1e-4f);
-                if (holdingSpot && !turningInPlace && fabsf(vel) < POS_INT_VEL_GATE_MPS &&
+                if (holdingSpot && !turningInPlace && fabsf(vel) < p.pos_int_vel_gate &&
                     (!balSaturated || (uBal * posErr < 0.0f))) {
-                    posInt = clampf(posInt + posWeight * posErr * dtCtrl, -MAX_POS_INT_MS, MAX_POS_INT_MS);
+                    posInt = clampf(posInt + posWeight * posErr * dtCtrl, -p.max_pos_int, p.max_pos_int);
                 } else if (fabsf(vRef) > 0.01f || turningInPlace) {
-                    posInt *= POS_INT_DRIVE_DECAY;
+                    posInt *= p.pos_int_drive_decay;
                 }
 
-                // 400 Hz YawKalman standstill encoder-heading anchor (zero heading drift + live Z-gyro bias learning)
-                bool hardDisturbance = (fabsf(vel) > YAW_ENC_UNLOCK_VEL || fabsf(theta) > ATT_KF_LEAK_TILT_MAX ||
-                                        fabsf(aAxle) > YAW_ENC_UNLOCK_ACC || imu.accZ <= 0.80f * ACC_1G_LSB);
-                if (!holdingSpot || turningInPlace || hardDisturbance) {
-                    yawEncLocked   = false;
-                    yawUnlockTicks = 0;
-                } else {
-                    bool calmForEnc = (fabsf(vel) < YAW_ENC_VEL_MAX && fabsf(aAxle) < YAW_ENC_ACC_MAX);
-                    if (!yawEncLocked) {
-                        if (calmForEnc) {
-                            ++yawUnlockTicks;
-                            if (fabsf(yawRateEnc) < YAW_ENC_LOCK_RATE || yawUnlockTicks >= YAW_ENC_LOCK_FALLBACK_TICKS) {
-                                yawEncRefTicksDiff = totalTicksR - totalTicksL;
-                                yawEncLockAngle    = yawKF.angle;
-                                yawEncLocked       = true;
-                                yawUnlockTicks     = 0;
-                            }
-                        }
-                    } else if (calmForEnc) {
-                        int64_t dTicksYaw  = (totalTicksR - totalTicksL) - yawEncRefTicksDiff;
-                        float   encYawMeas = wrapPi(yawEncLockAngle + (float)dTicksYaw * YAW_RAD_PER_TICK_DIFF);
-                        float   rYaw       = YAW_KF_R_BASE + YAW_KF_R_DYN * (vel * vel + 0.05f * aAxle * aAxle);
-                        yawAngle    = yawKF.update(encYawMeas, dtCtrl, rYaw);
-                        yawGyroBias = yawKF.bias;
-                        yawRate     = imu.gyrY - yawKF.bias;
-                    }
+                // 400 Hz smooth gyro + encoder-delta yaw fusion (no hard lock/unlock re-anchoring)
+                float dEncYaw = (float)(dRSigned - dLSigned) * cfg.yawRadPerTickDiff;
+                if (!justArmed && holdingSpot && !turningInPlace &&
+                    fabsf(theta) < p.att_leak_tilt_max && imu.accZ > 0.80f * ACC_1G_LSB) {
+                    float velFactor      = clampf(1.0f - fabsf(vel) / p.yaw_enc_vel_max, 0.0f, 1.0f);
+                    float tiltRateFactor = clampf(1.0f - fabsf(thetaDot) / p.yaw_enc_tdot_max, 0.0f, 1.0f);
+                    float encWeight      = p.yaw_enc_weight * velFactor * tiltRateFactor;
+                    yawAngle             = yawKF.fuseEncoderDelta(dEncYaw, dGyroYaw, encWeight);
                 }
 
-                float yawLimit = fminf(MAX_YAW_VOLTS, fmaxf(0.0f, vb - fabsf(uBal)));
+                float yawLimit = fminf(p.max_yaw_volts, fmaxf(0.0f, vb - fabsf(uBal)));
                 if (fabsf(cmd.yaw) >= 1e-4f) {
                     // Active turn command: Yaw Rate PI + back-EMF feedforward; yawRef tracks heading
                     yawRef     = yawAngle;
                     yawHoldInt = 0.0f;
                     float yawErr  = cmd.yaw - yawRate;
-                    float uYawFf  = (float)(KT_MOTOR * HALF_TRACK / R_WHEEL) * cmd.yaw;
-                    float uYawRaw = uYawFf + KP_YAW_RATE * yawErr + KI_YAW_RATE * yawInt;
+                    float uYawFf  = (p.kt_motor * p.half_track / p.r_wheel) * cmd.yaw;
+                    float uYawRaw = uYawFf + p.kp_yaw_rate * yawErr + p.ki_yaw_rate * yawInt;
                     uYaw          = clampf(uYawRaw, -yawLimit, yawLimit);
 
                     bool yawSaturated = (fabsf(uYawRaw) > yawLimit);
                     if (!yawSaturated || (uYawRaw * yawErr < 0.0f)) {
-                        yawInt = clampf(yawInt + yawErr * dtCtrl, -MAX_YAW_INT_RAD, MAX_YAW_INT_RAD);
+                        yawInt = clampf(yawInt + yawErr * dtCtrl, -p.max_yaw_int, p.max_yaw_int);
                     }
                 } else {
                     // Yaw command == 0: lock exact heading where turning stopped (or startup heading)
@@ -1035,32 +1252,38 @@ void controlTask(void*) {
                         yawRef     = yawAngle;
                     }
                     float yawAngErr = wrapPi(yawRef - yawAngle);
-                    float uYawRaw   = KP_YAW_HOLD * yawAngErr + KI_YAW_HOLD * yawHoldInt - KD_YAW_HOLD * yawRate;
+                    float uYawRaw   = p.kp_yaw_hold * yawAngErr + p.ki_yaw_hold * yawHoldInt - p.kd_yaw_hold * yawRate;
                     uYaw            = clampf(uYawRaw, -yawLimit, yawLimit);
 
                     bool yawSaturated = (fabsf(uYawRaw) > yawLimit);
                     if (!yawSaturated || (uYawRaw * yawAngErr < 0.0f)) {
-                        yawHoldInt = clampf(yawHoldInt + yawAngErr * dtCtrl, -MAX_YAW_HOLD_INT, MAX_YAW_HOLD_INT);
+                        yawHoldInt = clampf(yawHoldInt + yawAngErr * dtCtrl, -p.max_yaw_hold_int, p.max_yaw_hold_int);
                     }
                 }
                 prevCmdYaw = cmd.yaw;
 
-                driveMotor(MOTOR_L, uBal - uYaw, vb);
-                driveMotor(MOTOR_R, uBal + uYaw, vb);
+                driveMotor(MOTOR_L, uBal - uYaw, vb, p.deadband_duty, p.u_deadband_min);
+                driveMotor(MOTOR_R, uBal + uYaw, vb, p.deadband_duty, p.u_deadband_min);
             }
         }
 
         portENTER_CRITICAL(&sharedMux);
-        sharedTel = { theta, pos, vel, posInt, uBal, yawAngle, uYaw, attKF.leak };
+        sharedTel = { theta, pos, vel, posInt, uBal, yawAngle, uYaw, attKF.leak, yawKF.bias, attKF.bias };
         portEXIT_CRITICAL(&sharedMux);
     }
 }
 
 // ==================== ARDUINO LOOP HELPERS (LOW PRIORITY) ====================
 static void pollGamepad() {
+    float maxSpd = MAX_SPEED_MPS, maxYaw = MAX_YAW_RADS;
+    portENTER_CRITICAL(&sharedMux);
+    maxSpd = sharedCfg.params.max_speed;
+    maxYaw = sharedCfg.params.max_yaw_rads;
+    portEXIT_CRITICAL(&sharedMux);
+
     ControlCmd cmd = {};
     float joyVel = 0.0f, joyYaw = 0.0f;
-    if (wifiGamepadGetCmd(MAX_SPEED_MPS, MAX_YAW_RADS, joyVel, joyYaw)) {
+    if (wifiGamepadGetCmd(maxSpd, maxYaw, joyVel, joyYaw)) {
         cmd.vel = joyVel;
         cmd.yaw = joyYaw;
     }
@@ -1078,12 +1301,19 @@ static void pollGamepad() {
 static void pollBatteryAndTelemetry() {
     static int lowBattCount = 0;
 
+    float vCutoff = V_BATT_CUTOFF;
+    int   lbTicks = LOW_BATT_TICKS;
+    portENTER_CRITICAL(&sharedMux);
+    vCutoff = sharedCfg.params.v_batt_cutoff;
+    lbTicks = sharedCfg.params.low_batt_ticks;
+    portEXIT_CRITICAL(&sharedMux);
+
     if (inaOk) {
         float vMeas = 0.0f;
         if (readValidBatteryVoltage(vMeas)) {
             vBatt = 0.8f * vBatt + 0.2f * vMeas;
-            if (vBatt < V_BATT_CUTOFF) {
-                if (++lowBattCount >= LOW_BATT_TICKS) lowBattFault = true;
+            if (vBatt < vCutoff) {
+                if (++lowBattCount >= lbTicks) lowBattFault = true;
             } else {
                 lowBattCount = 0;
             }
@@ -1109,6 +1339,18 @@ void setup() {
     initLogSerial();
     initMotors();
 
+    gParamMutex = xSemaphoreCreateMutex();
+    RobotParams bootParams;
+    robotParamsSetDefaults(bootParams);
+    core0SavedInNvs = robotParamsLoadNvs(bootParams);
+    logPrintln(core0SavedInNvs ? "Loaded saved parameters from NVS flash."
+                               : "Using default firmware parameters.");
+
+    buildAndPublishConfig(bootParams, true, true, false, false);
+    logPrintf("esp-dsp LQI K = [%.3f, %.3f, %.3f, %.3f, %.3f]\n",
+              core0Cfg.K_lqi[0], core0Cfg.K_lqi[1], core0Cfg.K_lqi[2],
+              core0Cfg.K_lqi[3], core0Cfg.K_lqi[4]);
+
     inaOk = initINA226();
     if (inaOk) {
         delay(25); // Wait one 16x averaged conversion (~17.6 ms)
@@ -1116,35 +1358,31 @@ void setup() {
         if (readValidBatteryVoltage(vInit)) {
             vBatt = vInit;
             logPrintf("INA226 OK, Vbatt = %.2f V\n", vBatt);
-            if (vInit < V_BATT_CUTOFF) {
+            if (vInit < core0Cfg.params.v_batt_cutoff) {
                 lowBattFault = true;
-                logPrintln("LOW BATTERY at boot (< 9.9 V) — motors locked out!");
+                logPrintf("LOW BATTERY at boot (< %.2f V) — motors locked out!\n",
+                          core0Cfg.params.v_batt_cutoff);
             }
         }
     } else {
-        logPrintln("INA226 not found (using nominal 11.4 V fallback).");
+        vBatt = core0Cfg.params.v_batt_fallback;
+        logPrintf("INA226 not found (using nominal %.2f V fallback).\n", vBatt);
     }
-
-    dsps_biquad_gen_lpf_f32(coefAcc, ACC_LPF_HZ / FS_IMU, BUTTERWORTH_Q);
-    dsps_biquad_gen_lpf_f32(coefGyr, GYR_LPF_HZ / FS_IMU, BUTTERWORTH_Q);
-
-    computeLQI_ESPDSP(K_lqi);
-    logPrintf("esp-dsp LQI K = [%.3f, %.3f, %.3f, %.3f, %.3f]\n",
-              K_lqi[0], K_lqi[1], K_lqi[2], K_lqi[3], K_lqi[4]);
 
     while (!initBMI160()) {
         logPrintln("BMI160 init failed — retrying in 1 s...");
         delay(1000);
     }
-    calibrateIMU();
-    velKF.reset((float)R_WHEEL * attKF.angle);
+    calibrateIMU(core0Cfg);
+    velKF.reset(core0Cfg.params.r_wheel * attKF.angle);
     initEncoders();
 
+    wifiGamepadSetParamHooks(onWebGetParams, onWebSetParams, onWebAction);
     wifiGamepadBegin();
 
     // Clear any pending BMI160 DRDY before starting controlTask (keeps Wire1 single-owner)
     ImuSample prime = {};
-    readFilteredIMU(prime);
+    readFilteredIMU(prime, core0Cfg.coefAcc, core0Cfg.coefGyr);
 
     // Priority below ESP-IDF ipc1 (24) & esp_timer (22), well above Arduino loop (1)
     xTaskCreatePinnedToCore(controlTask, "ctrl_800_400", 6144, nullptr,

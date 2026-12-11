@@ -261,6 +261,166 @@ html,body{
   .stop-btn{padding:8px}
   .stat .v{font-size:12px}
 }
+/* Mobile-First Parameter Tuning Screen */
+.cfg-ov{
+  position:fixed;inset:0;z-index:50;display:none;
+  background:rgba(5,8,14,.82);backdrop-filter:blur(4px);
+  justify-content:flex-end;align-items:stretch;
+  touch-action:auto;
+}
+.cfg-ov.open{display:flex}
+.cfg-panel{
+  width:min(680px,100vw);height:100dvh;background:var(--bg);
+  border-left:1px solid var(--edge);display:flex;flex-direction:column;
+  box-shadow:-12px 0 36px rgba(0,0,0,.75);overflow:hidden;
+}
+@media (max-width:680px){.cfg-panel{width:100vw;border-left:none}}
+.cfg-hdr{
+  padding:max(6px,env(safe-area-inset-top)) max(10px,env(safe-area-inset-right)) 6px max(10px,env(safe-area-inset-left));
+  background:var(--panel);border-bottom:1px solid var(--edge);
+  display:flex;flex-direction:column;gap:6px;flex-shrink:0;
+}
+.cfg-top{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.cfg-title{font-size:12px;font-weight:800;letter-spacing:.08em;display:flex;align-items:center;gap:6px;white-space:nowrap}
+.cfg-st{
+  font-size:10px;font-weight:800;padding:2px 6px;border-radius:6px;
+  background:#1f293d;color:var(--muted);border:1px solid var(--edge);
+}
+.cfg-st.ok{background:rgba(34,197,94,.16);color:var(--green);border-color:rgba(34,197,94,.45)}
+.cfg-st.mod{background:rgba(245,158,11,.16);color:var(--amber);border-color:rgba(245,158,11,.45)}
+.cfg-st.err{background:rgba(239,68,68,.2);color:var(--red);border-color:rgba(239,68,68,.55)}
+.cfg-tel{
+  display:flex;align-items:center;gap:8px;font-size:11px;font-weight:700;
+  font-variant-numeric:tabular-nums;color:var(--text);
+  background:var(--well);border:1px solid #202a3d;border-radius:8px;padding:4px 8px;
+  overflow:hidden;white-space:nowrap;
+}
+.cfg-tel .tdot{width:7px;height:7px;border-radius:50%;background:var(--amber);flex-shrink:0}
+.cfg-tel .tdot.bal{background:var(--green);box-shadow:0 0 6px var(--green)}
+.cfg-tel .tdot.low{background:var(--red);box-shadow:0 0 6px var(--red)}
+.cfg-tel span{color:var(--muted);font-weight:600;margin-right:2px}
+.cfg-close{
+  background:#1d2536;border:1px solid var(--edge);color:var(--text);
+  border-radius:9px;min-width:36px;height:34px;font-size:15px;font-weight:700;
+  display:grid;place-items:center;cursor:pointer;flex-shrink:0;
+}
+.cfg-tabs{
+  display:flex;gap:5px;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;
+  padding-bottom:1px;touch-action:pan-x;
+}
+.cfg-tabs::-webkit-scrollbar{display:none}
+.cfg-tab{
+  flex:0 0 auto;background:var(--well);border:1px solid #222d42;color:var(--muted);
+  border-radius:999px;padding:6px 11px;font-size:12px;font-weight:700;cursor:pointer;
+  white-space:nowrap;
+}
+.cfg-tab.on{
+  background:rgba(34,211,238,.18);border-color:rgba(34,211,238,.6);color:#fff;
+}
+.cfg-scroll{
+  flex:1;overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;
+  padding:8px max(10px,env(safe-area-inset-right)) 14px max(10px,env(safe-area-inset-left));
+  display:flex;flex-direction:column;gap:8px;touch-action:pan-y;
+}
+.cfg-tools{
+  background:var(--panel);border:1px solid var(--edge);border-radius:12px;
+  padding:8px;display:flex;flex-direction:column;gap:7px;
+}
+.cfg-bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.cfg-search{
+  flex:1;min-width:140px;background:var(--well);border:1px solid var(--edge);border-radius:9px;
+  color:var(--text);padding:7px 10px;font-size:16px;line-height:1.2;outline:none;
+  user-select:text;-webkit-user-select:text;
+}
+.cfg-search:focus{border-color:var(--cyan)}
+.cfg-pill-tog{
+  display:inline-flex;align-items:center;gap:5px;background:var(--well);
+  border:1px solid var(--edge);border-radius:9px;padding:7px 9px;
+  font-size:12px;font-weight:700;color:var(--muted);cursor:pointer;white-space:nowrap;
+}
+.cfg-pill-tog.on{border-color:rgba(34,211,238,.55);color:var(--cyan);background:rgba(34,211,238,.1)}
+.cfg-live{
+  background:var(--well);border:1px solid #202a3d;border-radius:9px;padding:6px 8px;
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;
+  color:var(--cyan);display:flex;flex-wrap:wrap;gap:4px 10px;justify-content:space-between;
+}
+.cfg-live span{color:var(--muted)}
+.cfg-live b{color:var(--text);font-weight:700}
+.cfg-acts{display:flex;flex-wrap:wrap;gap:5px}
+.cfg-btn{
+  background:#1d2536;border:1px solid var(--edge);color:var(--text);
+  border-radius:9px;padding:7px 10px;font-size:12px;font-weight:700;cursor:pointer;
+  min-height:34px;
+}
+.cfg-btn:active{transform:scale(.96)}
+.cfg-btn.warn{background:rgba(239,68,68,.15);border-color:rgba(239,68,68,.45);color:#fca5a5}
+.cfg-sec-hdr{
+  font-size:11px;font-weight:800;letter-spacing:.08em;color:var(--muted);
+  text-transform:uppercase;padding:4px 2px 0;grid-column:1/-1;
+}
+.cfg-grid{
+  display:grid;grid-template-columns:repeat(auto-fill,minmax(265px,1fr));gap:8px;
+}
+.p-card{
+  background:var(--panel);border:1.5px solid #202a3d;border-radius:12px;padding:9px 10px;
+  display:flex;flex-direction:column;gap:7px;touch-action:pan-y;
+}
+.p-card.dirty{border-color:var(--amber);box-shadow:0 0 0 1px rgba(245,158,11,.25)}
+.p-head{display:flex;justify-content:space-between;align-items:flex-start;gap:6px}
+.p-lbl{font-size:13px;font-weight:700;color:var(--text);line-height:1.2}
+.p-meta{display:flex;align-items:center;gap:5px;flex-shrink:0}
+.p-key{font-family:ui-monospace,Consolas,monospace;font-size:10px;color:var(--muted)}
+.p-unit{
+  font-size:10px;font-weight:700;color:var(--cyan);background:rgba(34,211,238,.1);
+  border-radius:5px;padding:1px 5px;
+}
+.p-step-row{display:flex;align-items:center;gap:6px}
+.p-step{
+  width:42px;height:40px;border-radius:10px;border:1px solid #2b3852;
+  background:linear-gradient(180deg,#202a3f,#151c2b);color:#fff;
+  font-size:20px;font-weight:700;line-height:1;display:grid;place-items:center;
+  cursor:pointer;flex-shrink:0;touch-action:manipulation;
+}
+.p-step:active{background:#2a3a58;border-color:var(--cyan);transform:scale(.95)}
+.p-num{
+  flex:1;min-width:0;height:40px;background:var(--well);border:1.5px solid var(--edge);
+  border-radius:10px;color:#fff;padding:0 10px;font-size:16px;font-weight:700;
+  font-variant-numeric:tabular-nums;text-align:center;outline:none;
+  user-select:text;-webkit-user-select:text;
+}
+.p-num:focus{border-color:var(--cyan)}
+.p-rng-wrap{display:none;padding:2px 0 0}
+.cfg-panel.show-sliders .p-rng-wrap{display:block}
+.p-rng{
+  width:100%;height:30px;margin:0;-webkit-appearance:none;appearance:none;
+  background:transparent;cursor:pointer;touch-action:pan-x;
+}
+.p-rng::-webkit-slider-runnable-track{height:6px;border-radius:3px;background:#243047}
+.p-rng::-webkit-slider-thumb{
+  -webkit-appearance:none;appearance:none;width:26px;height:26px;border-radius:50%;
+  background:var(--cyan);border:2px solid #0b101b;margin-top:-10px;
+  box-shadow:0 2px 8px rgba(0,0,0,.6);
+}
+.p-rng::-moz-range-track{height:6px;border-radius:3px;background:#243047}
+.p-rng::-moz-range-thumb{
+  width:26px;height:26px;border-radius:50%;background:var(--cyan);border:2px solid #0b101b;
+}
+.cfg-foot{
+  padding:8px max(10px,env(safe-area-inset-right)) max(8px,env(safe-area-inset-bottom)) max(10px,env(safe-area-inset-left));
+  background:var(--panel);border-top:1px solid var(--edge);
+  display:grid;grid-template-columns:1fr 1fr auto;gap:7px;flex-shrink:0;
+}
+.foot-btn{
+  height:42px;border-radius:11px;border:1.5px solid var(--edge);
+  background:#1d2536;color:var(--text);font-size:13px;font-weight:800;
+  letter-spacing:.04em;cursor:pointer;padding:0 12px;touch-action:manipulation;
+}
+.foot-btn:active{transform:scale(.97)}
+.foot-btn.pri{background:rgba(34,211,238,.18);border-color:rgba(34,211,238,.6);color:var(--cyan)}
+.foot-btn.pri.pend{background:var(--cyan);color:#06121a}
+.foot-btn.save{background:rgba(34,197,94,.18);border-color:rgba(34,197,94,.55);color:var(--green)}
+.foot-btn.stop{background:linear-gradient(180deg,#7f1d1d,#450a0a);border-color:rgba(239,68,68,.65);color:#fecaca;padding:0 16px}
+.foot-btn.stop:active{background:var(--red);color:#fff}
 </style>
 </head>
 <body>
@@ -284,6 +444,7 @@ html,body{
     </div>
     <div style="display:flex;align-items:center;gap:6px">
       <span class="pad-badge" id="padBadge" title="Physical Bluetooth/USB Gamepad">PAD</span>
+      <button class="icon-btn" id="cfgBtn" title="Configure Parameters">&#x2699;</button>
       <button class="icon-btn" id="fsBtn" title="Fullscreen Landscape">&#x26F6;</button>
     </div>
   </div>
@@ -376,6 +537,51 @@ html,body{
       <div class="knob" id="rightKnob"></div>
     </div>
     <div class="stick-val" id="rightVal">X: 0% &nbsp; Y: 0%</div>
+  </div>
+</div>
+
+<!-- Parameter Configuration Screen -->
+<div class="cfg-ov" id="cfgOv">
+  <div class="cfg-panel" id="cfgPanel">
+    <div class="cfg-hdr">
+      <div class="cfg-top">
+        <div class="cfg-title">TUNE <span class="cfg-st" id="cfgSt">IDLE</span></div>
+        <div class="cfg-tel">
+          <span class="tdot" id="cfgBalDot"></span>
+          <div><span>th</span><b id="cfgTh">0.0&deg;</b></div>
+          <div><span>y</span><b id="cfgYaw">0&deg;</b></div>
+          <div><span>u</span><b id="cfgU">0.0V</b></div>
+        </div>
+        <button class="cfg-close" id="cfgClose" title="Close">&#x2715;</button>
+      </div>
+      <div class="cfg-tabs" id="cfgTabs"></div>
+    </div>
+    <div class="cfg-scroll" id="cfgScroll">
+      <div class="cfg-tools">
+        <div class="cfg-bar">
+          <input class="cfg-search" id="cfgSearch" type="search" placeholder="Search 72 params...">
+          <button class="cfg-pill-tog on" id="togAuto" type="button">Auto</button>
+          <button class="cfg-pill-tog" id="togSliders" type="button">Sliders</button>
+        </div>
+        <div class="cfg-live">
+          <div>K=<b id="cfgK">--</b></div>
+          <div><span>lk:</span><b id="cfgLk">--</b> <span>bY:</span><b id="cfgBy">--</b> <span>bP:</span><b id="cfgBp">--</b></div>
+        </div>
+        <div class="cfg-acts">
+          <button class="cfg-btn" id="actStand" type="button">Standstill</button>
+          <button class="cfg-btn" id="actBal" type="button">Balanced</button>
+          <button class="cfg-btn" id="actZeroY" type="button">Zero Yaw</button>
+          <button class="cfg-btn" id="actRstLk" type="button">Reset Leak</button>
+          <button class="cfg-btn warn" id="actReset" type="button">Defaults</button>
+        </div>
+      </div>
+      <div class="cfg-grid" id="cfgGrid"></div>
+    </div>
+    <div class="cfg-foot">
+      <button class="foot-btn pri" id="actApply" type="button">Apply</button>
+      <button class="foot-btn save" id="actSave" type="button">Save NVS</button>
+      <button class="foot-btn stop" id="cfgStop" type="button">STOP</button>
+    </div>
   </div>
 </div>
 
@@ -559,7 +765,12 @@ html,body{
   $('stopBtn').addEventListener('pointerdown', (e) => { e.stopPropagation(); emergencyStop(); });
 
   // --- Keyboard Support (Laptop / Desktop) ---
+  let cfgOpen = false;
   window.addEventListener('keydown', (e) => {
+    const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (e.key === 'Escape' && cfgOpen) { closeCfg(); return; }
+    if (cfgOpen) return;
     if (e.repeat) return;
     const k = e.key.toLowerCase();
     if (k === ' ') { e.preventDefault(); emergencyStop(); return; }
@@ -701,6 +912,12 @@ html,body{
           if (d.lb) { balBadge.className = 'badge low'; balBadge.textContent = 'LOW BATT'; }
           else if (d.bal) { balBadge.className = 'badge bal'; balBadge.textContent = 'BALANCING'; }
           else { balBadge.className = 'badge dis'; balBadge.textContent = 'DISARMED'; }
+          if (cfgOpen) {
+            cfgTh.textContent = (d.th >= 0 ? '+' : '') + d.th.toFixed(1) + '\u00B0';
+            cfgYaw.textContent = Math.round(d.y) + '\u00B0';
+            cfgU.textContent = d.u.toFixed(1) + 'V';
+            cfgBalDot.className = 'tdot' + (d.lb ? ' low' : (d.bal ? ' bal' : ''));
+          }
         } catch (_) {}
       }
     };
@@ -725,6 +942,398 @@ html,body{
       try { ws.close(); } catch (_) {}
     }
   }
+
+  // --- Mobile-First Live Parameter Config Screen ---
+  const QUICK_KEYS = new Set([
+    'theta_offset_deg','q_pos','q_theta','q_int_pos','r_weight',
+    'deadband_duty','u_deadband_min','max_speed',
+    'kp_yaw_hold','ki_yaw_hold','kd_yaw_hold','yaw_enc_weight',
+    'emf_comp_frac','r_motor'
+  ]);
+  // [key, label, min, max, step, unit]
+  const PARAM_GROUPS = [
+    { id: 'lqi', tab: 'LQI', name: 'LQI Balance Weights (recomputes K)', items: [
+      ['q_pos',       'Q Position',       0.1,  1500, 5,     ''],
+      ['q_vel',       'Q Velocity',       0.1,  200,  0.5,   ''],
+      ['q_theta',     'Q Pitch Angle',    1,    2000, 10,    ''],
+      ['q_theta_dot', 'Q Pitch Rate',     0.01, 50,   0.1,   ''],
+      ['q_int_pos',   'Q Pos Integral',   0,    500,  2,     ''],
+      ['r_weight',    'R Control Effort', 0.1,  50,   0.5,   ''],
+      ['max_pos_int', 'Max Pos Integral', 0,    15,   0.1,   'm*s'],
+    ]},
+    { id: 'bal', tab: 'Balance', name: 'Balance Setpoint, Tilt Priority & Deadband', items: [
+      ['theta_offset_deg',    'Pitch Zero Offset',   -15,  15,   0.05,  'deg'],
+      ['tilt_cutoff_deg',     'Fall Cutoff Angle',    15,  65,   1.0,   'deg'],
+      ['reengage_tilt_deg',   'Re-arm Upright Angle', 2,   25,   0.5,   'deg'],
+      ['tilt_prio_start_deg', 'Tilt Priority Start',  1,   30,   0.5,   'deg'],
+      ['tilt_prio_full_deg',  'Tilt Priority Full',   5,   50,   0.5,   'deg'],
+      ['deadband_duty',       'Deadband Bias Duty',   0,   0.15, 0.002, 'duty'],
+      ['u_deadband_min',      'Deadband Ramp Window', 0.05,2.5,  0.05,  'V'],
+    ]},
+    { id: 'drv', tab: 'Drive', name: 'Drive, Braking & Position Hold', items: [
+      ['max_speed',           'Max Linear Speed',     0.05, 0.80, 0.01,  'm/s'],
+      ['max_accel',           'Max Linear Accel',     0.05, 2.0,  0.05,  'm/s2'],
+      ['max_pos_lag',         'Max Position Error',   0.02, 0.60, 0.01,  'm'],
+      ['max_vel_fb',          'Max Velocity FB Cap',  0.05, 0.80, 0.01,  'm/s'],
+      ['pos_int_vel_gate',    'PosInt Velocity Gate', 0.005,0.20, 0.005, 'm/s'],
+      ['pos_int_drive_decay', 'PosInt Drive Decay',   0.95, 1.0,  0.001, '/tick'],
+      ['stop_settle_vel',     'Stop Settle Velocity', 0.005,0.15, 0.005, 'm/s'],
+      ['stop_shove_dv',       'Stop Shove dV Trigger',0.005,0.20, 0.005, 'm/s'],
+      ['stop_settle_ticks',   'Stop Settle Max Ticks',10,   400,  5,     'ticks'],
+    ]},
+    { id: 'yaw', tab: 'Yaw', name: 'Yaw Control & Yaw Estimator', items: [
+      ['max_yaw_rads',      'Max Yaw Rate',          0.2,  4.0,   0.05,   'rad/s'],
+      ['kp_yaw_rate',       'Yaw Rate Kp',           0,    10,    0.1,    ''],
+      ['ki_yaw_rate',       'Yaw Rate Ki',           0,    20,    0.2,    ''],
+      ['kp_yaw_hold',       'Yaw Hold Kp',           0,    15,    0.2,    ''],
+      ['ki_yaw_hold',       'Yaw Hold Ki',           0,    20,    0.2,    ''],
+      ['kd_yaw_hold',       'Yaw Hold Kd',           0,    3,     0.05,   ''],
+      ['max_yaw_volts',     'Max Yaw Voltage',       0.5,  7.0,   0.1,    'V'],
+      ['max_yaw_int',       'Yaw Turn Int Clamp',    0,    6.0,   0.1,    'rad'],
+      ['max_yaw_hold_int',  'Yaw Hold Int Clamp',    0,    3.0,   0.05,   'rad*s'],
+      ['yaw_enc_weight',    'Enc-Delta Fusion Wt',   0,    1.0,   0.05,   ''],
+      ['yaw_enc_vel_max',   'Enc Fusion Vel Fade',   0.02, 0.50,  0.01,   'm/s'],
+      ['yaw_enc_tdot_max',  'Enc Fusion tDot Fade',  0.05, 2.0,   0.05,   'rad/s'],
+      ['yaw_kf_q_bias',     'Yaw ZUPT Q_bias',       0,    1e-5,  1e-8,   ''],
+      ['yaw_zupt_r_rate',   'Yaw ZUPT R_rate',       0.001,0.5,   0.005,  ''],
+      ['yaw_zupt_ticks',    'Yaw ZUPT Still Ticks',  10,   400,   10,     'ticks'],
+      ['yaw_zupt_tdot_max', 'Yaw ZUPT Max tDot',     0.01, 0.30,  0.01,   'rad/s'],
+      ['yaw_zupt_gyro_max', 'Yaw ZUPT Max Gyro',     0.01, 0.30,  0.01,   'rad/s'],
+    ]},
+    { id: 'flt', tab: 'Filters', name: 'IMU Biquads & Kalman Filters', items: [
+      ['acc_lpf_hz',        'Accel LPF Cutoff',     5,     180,   2,      'Hz'],
+      ['gyr_lpf_hz',        'Gyro LPF Cutoff',      10,    220,   2,      'Hz'],
+      ['att_q_angle',       'Att KF Q_angle',       1e-7,  1e-3,  1e-5,   ''],
+      ['att_q_bias',        'Att KF Q_bias',        1e-9,  1e-5,  1e-7,   ''],
+      ['att_q_leak',        'Att KF Q_leak',        0,     1e-4,  1e-6,   ''],
+      ['att_r_base',        'Att KF R_base',        0.005, 2.0,   0.01,   ''],
+      ['att_r_dyn',         'Att KF R_dyn Gain',    0,     100,   1.0,    ''],
+      ['gyro_leak_init',    'Gyro Z->Y Leak Init', -0.15,  0.15,  0.002,  ''],
+      ['max_gyro_leak',     'Max Gyro Leak Clamp',  0,     0.30,  0.01,   ''],
+      ['att_leak_tilt_max', 'Leak Adapt Max Tilt',  0.05,  0.50,  0.01,   'rad'],
+      ['att_leak_yaw_min',  'Leak Adapt Min Yaw',   0.02,  0.80,  0.01,   'rad/s'],
+      ['a_axle_max',        'Axle Accel Comp Cap',  1,     25,    0.5,    'm/s2'],
+      ['vel_q_pos',         'Vel KF Q_pos',         1e-8,  1e-3,  1e-6,   ''],
+      ['vel_q_vel',         'Vel KF Q_vel',         1e-4,  1.0,   0.005,  ''],
+      ['vel_r_pos',         'Vel KF R_pos',         1e-7,  1e-3,  1e-5,   ''],
+    ]},
+    { id: 'plt', tab: 'Plant', name: 'Physical Plant & Motor Model (recomputes K)', items: [
+      ['m_body',        'Body Mass',            0.10, 3.0,   0.01,   'kg'],
+      ['m_wheel',       'Single Wheel Mass',    0.005,0.30,  0.005,  'kg'],
+      ['r_wheel',       'Wheel Radius',         0.015,0.10,  0.0005, 'm'],
+      ['half_track',    'Half Track Width',     0.04, 0.25,  0.002,  'm'],
+      ['l_com',         'CoM Height Above Axle',0.02, 0.20,  0.001,  'm'],
+      ['i_body',        'Body Pitch Inertia',   2e-4, 0.02,  1e-4,   'kg*m2'],
+      ['i_rotor_refl',  'Reflected Rotor I',    0,    5e-4,  5e-6,   'kg*m2'],
+      ['r_motor',       'Effective Motor R',    2.0,  40.0,  0.5,    'Ohm'],
+      ['kt_motor',      'Motor Kt / Ke',        0.1,  2.5,   0.01,   'V*s'],
+      ['emf_comp_frac', 'Back-EMF Comp Frac',   0,    1.0,   0.05,   ''],
+      ['cpr_wheel',     'Encoder CPR (4x)',     200,  10000, 1.0,    'cpr'],
+    ]},
+    { id: 'saf', tab: 'Safety', name: 'Battery & Safety Cutoffs', items: [
+      ['v_batt_fallback',     'Fallback Voltage',    9.0,  13.0, 0.1,  'V'],
+      ['v_batt_cutoff',       'Low-Batt Cutoff',     8.5,  12.0, 0.1,  'V'],
+      ['v_batt_safe_floor',   'Voltage Safe Floor',  6.5,  11.0, 0.1,  'V'],
+      ['low_batt_ticks',      'Low-Batt Debounce',   5,    150,  5,    'ticks'],
+      ['imu_drdy_timeout_ms', 'IMU DRDY Timeout',    10,   300,  5,    'ms'],
+      ['imu_max_fails',       'IMU Max Consec Fails',2,    50,   1,    'cnt'],
+    ]},
+  ];
+
+  const cfgOv = $('cfgOv'), cfgPanel = $('cfgPanel'), cfgTabs = $('cfgTabs');
+  const cfgScroll = $('cfgScroll'), cfgGrid = $('cfgGrid'), cfgSt = $('cfgSt');
+  const cfgK = $('cfgK'), cfgLk = $('cfgLk'), cfgBy = $('cfgBy'), cfgBp = $('cfgBp');
+  const cfgTh = $('cfgTh'), cfgYaw = $('cfgYaw'), cfgU = $('cfgU'), cfgBalDot = $('cfgBalDot');
+  const cfgSearch = $('cfgSearch'), togAuto = $('togAuto'), togSliders = $('togSliders');
+  const actApply = $('actApply');
+
+  let autoApply = true;
+  let showSliders = (window.innerWidth >= 720);
+  let activeTab = 'quick';
+  const paramVals = {};
+  const dirtyKeys = new Set();
+  const renderedCards = {};
+  let autoPushTimer = null;
+
+  function applyToggleUI() {
+    togAuto.classList.toggle('on', autoApply);
+    togSliders.classList.toggle('on', showSliders);
+    cfgPanel.classList.toggle('show-sliders', showSliders);
+  }
+  applyToggleUI();
+
+  function setCfgStatus(txt, cls) {
+    cfgSt.textContent = txt;
+    cfgSt.className = 'cfg-st' + (cls ? (' ' + cls) : '');
+    const n = dirtyKeys.size;
+    actApply.textContent = n > 0 ? `Apply (${n})` : 'Apply';
+    actApply.classList.toggle('pend', n > 0);
+  }
+
+  function fmtStepVal(v, st) {
+    if (st >= 1) return String(Math.round(v));
+    const dec = Math.max(0, Math.min(8, Math.ceil(-Math.log10(st)) + 1));
+    return String(Number(v.toFixed(dec)));
+  }
+
+  function scheduleAutoPush(key, val) {
+    if (!autoApply) return;
+    if (autoPushTimer) clearTimeout(autoPushTimer);
+    autoPushTimer = setTimeout(() => {
+      autoPushTimer = null;
+      const payload = {};
+      dirtyKeys.forEach((k) => { if (paramVals[k] !== undefined) payload[k] = paramVals[k]; });
+      if (Object.keys(payload).length === 0) payload[key] = val;
+      pushParams(payload);
+    }, 180);
+  }
+
+  function bindHoldStep(btn, fn) {
+    let holdT = null, repT = null;
+    const stop = () => {
+      if (holdT) { clearTimeout(holdT); holdT = null; }
+      if (repT) { clearInterval(repT); repT = null; }
+    };
+    btn.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      btn.setPointerCapture(e.pointerId);
+      fn(); buzz(8);
+      holdT = setTimeout(() => { repT = setInterval(fn, 75); }, 360);
+    });
+    btn.addEventListener('pointerup', stop);
+    btn.addEventListener('pointercancel', stop);
+    btn.addEventListener('lostpointercapture', stop);
+  }
+
+  function buildTabs() {
+    const tabs = [{ id: 'quick', label: '\u2605 Quick' }]
+      .concat(PARAM_GROUPS.map(g => ({ id: g.id, label: g.tab })))
+      .concat([{ id: 'all', label: 'All (72)' }]);
+    cfgTabs.innerHTML = '';
+    tabs.forEach((t) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cfg-tab' + (t.id === activeTab ? ' on' : '');
+      b.textContent = t.label;
+      b.dataset.tab = t.id;
+      b.addEventListener('click', () => {
+        activeTab = t.id;
+        cfgSearch.value = '';
+        cfgTabs.querySelectorAll('.cfg-tab').forEach(x => x.classList.toggle('on', x.dataset.tab === activeTab));
+        renderVisibleCards();
+        cfgScroll.scrollTop = 0;
+        buzz(8);
+      });
+      cfgTabs.appendChild(b);
+    });
+  }
+
+  function makeCard(item) {
+    const [key, lbl, mn, mx, st, unit] = item;
+    const card = document.createElement('div');
+    card.className = 'p-card' + (dirtyKeys.has(key) ? ' dirty' : '');
+    const curVal = (paramVals[key] !== undefined) ? paramVals[key] : mn;
+    card.innerHTML =
+      `<div class="p-head"><div class="p-lbl">${lbl}</div>` +
+      `<div class="p-meta"><span class="p-key">${key}</span>${unit ? `<span class="p-unit">${unit}</span>` : ''}</div></div>` +
+      `<div class="p-step-row"><button class="p-step" data-d="-1" type="button">&minus;</button>` +
+      `<input class="p-num" type="number" inputmode="decimal" step="any">` +
+      `<button class="p-step" data-d="1" type="button">+</button></div>` +
+      `<div class="p-rng-wrap"><input class="p-rng" type="range" min="${mn}" max="${mx}" step="${st}"></div>`;
+    const num = card.querySelector('.p-num');
+    const rng = card.querySelector('.p-rng');
+    const btnM = card.querySelector('[data-d="-1"]');
+    const btnP = card.querySelector('[data-d="1"]');
+    num.value = String(curVal);
+    rng.value = clamp(curVal, mn, mx);
+
+    const setVal = (v, pushNow) => {
+      if (isNaN(v)) return;
+      paramVals[key] = v;
+      num.value = fmtStepVal(v, st);
+      rng.value = clamp(v, mn, mx);
+      dirtyKeys.add(key);
+      card.classList.add('dirty');
+      setCfgStatus('MODIFIED', 'mod');
+      if (pushNow) scheduleAutoPush(key, v);
+    };
+
+    bindHoldStep(btnM, () => {
+      const cur = parseFloat(num.value);
+      const next = clamp((isNaN(cur) ? mn : cur) - st, mn, mx);
+      setVal(next, true);
+    });
+    bindHoldStep(btnP, () => {
+      const cur = parseFloat(num.value);
+      const next = clamp((isNaN(cur) ? mn : cur) + st, mn, mx);
+      setVal(next, true);
+    });
+    num.addEventListener('input', () => {
+      const v = parseFloat(num.value);
+      if (!isNaN(v)) {
+        paramVals[key] = v;
+        rng.value = clamp(v, mn, mx);
+        dirtyKeys.add(key);
+        card.classList.add('dirty');
+        setCfgStatus('MODIFIED', 'mod');
+      }
+    });
+    num.addEventListener('change', () => {
+      const v = parseFloat(num.value);
+      if (!isNaN(v) && autoApply) pushParams({ [key]: v });
+    });
+    rng.addEventListener('input', () => {
+      const v = parseFloat(rng.value);
+      paramVals[key] = v;
+      num.value = fmtStepVal(v, st);
+      dirtyKeys.add(key);
+      card.classList.add('dirty');
+      setCfgStatus('MODIFIED', 'mod');
+    });
+    rng.addEventListener('change', () => {
+      const v = parseFloat(rng.value);
+      if (!isNaN(v) && autoApply) pushParams({ [key]: v });
+    });
+
+    renderedCards[key] = { card, num, rng, mn, mx };
+    return card;
+  }
+
+  function renderVisibleCards() {
+    cfgGrid.innerHTML = '';
+    Object.keys(renderedCards).forEach(k => delete renderedCards[k]);
+    const q = cfgSearch.value.trim().toLowerCase();
+
+    if (q) {
+      PARAM_GROUPS.forEach((g) => {
+        const hits = g.items.filter(([k, l]) => (k + ' ' + l + ' ' + g.name).toLowerCase().includes(q));
+        if (!hits.length) return;
+        const h = document.createElement('div');
+        h.className = 'cfg-sec-hdr';
+        h.textContent = g.name;
+        cfgGrid.appendChild(h);
+        hits.forEach(item => cfgGrid.appendChild(makeCard(item)));
+      });
+      return;
+    }
+
+    if (activeTab === 'quick') {
+      const h = document.createElement('div');
+      h.className = 'cfg-sec-hdr';
+      h.textContent = 'Most Tuned Parameters (14)';
+      cfgGrid.appendChild(h);
+      PARAM_GROUPS.forEach((g) => {
+        g.items.forEach((item) => {
+          if (QUICK_KEYS.has(item[0])) cfgGrid.appendChild(makeCard(item));
+        });
+      });
+      return;
+    }
+
+    PARAM_GROUPS.forEach((g) => {
+      if (activeTab !== 'all' && g.id !== activeTab) return;
+      const h = document.createElement('div');
+      h.className = 'cfg-sec-hdr';
+      h.textContent = g.name;
+      cfgGrid.appendChild(h);
+      g.items.forEach(item => cfgGrid.appendChild(makeCard(item)));
+    });
+  }
+
+  buildTabs();
+  renderVisibleCards();
+
+  function hydrateParams(data, statusLabel) {
+    if (!data || !data.params) return;
+    Object.assign(paramVals, data.params);
+    dirtyKeys.clear();
+    Object.keys(renderedCards).forEach((k) => {
+      if (paramVals[k] === undefined) return;
+      const e = renderedCards[k];
+      e.num.value = String(paramVals[k]);
+      e.rng.value = clamp(paramVals[k], e.mn, e.mx);
+      e.card.classList.remove('dirty');
+    });
+    if (Array.isArray(data.k)) {
+      cfgK.textContent = '[' + data.k.map(x => Number(x).toFixed(2)).join(', ') + ']';
+    }
+    if (data.live) {
+      cfgLk.textContent = Number(data.live.leak).toFixed(4);
+      cfgBy.textContent = Number(data.live.yb).toFixed(4);
+      cfgBp.textContent = Number(data.live.pb).toFixed(4);
+    }
+    setCfgStatus(statusLabel || (data.saved ? 'SAVED' : 'LIVE'), 'ok');
+  }
+
+  async function fetchParams() {
+    setCfgStatus('LOADING', '');
+    try {
+      const r = await fetch('/api/params', { cache: 'no-store' });
+      if (!r.ok) throw new Error(r.status);
+      hydrateParams(await r.json());
+    } catch (_) { setCfgStatus('OFFLINE', 'err'); }
+  }
+
+  async function pushParams(obj) {
+    setCfgStatus('APPLYING', 'mod');
+    try {
+      const r = await fetch('/api/params', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(obj),
+      });
+      if (!r.ok) throw new Error(r.status);
+      hydrateParams(await r.json(), 'APPLIED');
+      buzz(10);
+    } catch (_) { setCfgStatus('ERROR', 'err'); }
+  }
+
+  async function postAction(act, label) {
+    setCfgStatus('WORKING', 'mod');
+    try {
+      const r = await fetch('/api/action', { method: 'POST', body: act });
+      if (!r.ok) throw new Error(r.status);
+      hydrateParams(await r.json(), label);
+      buzz(15);
+    } catch (_) { setCfgStatus('ERROR', 'err'); }
+  }
+
+  function openCfg() {
+    cfgOpen = true;
+    keys.clear();
+    cfgOv.classList.add('open');
+    fetchParams();
+  }
+  function closeCfg() {
+    cfgOpen = false;
+    cfgOv.classList.remove('open');
+  }
+
+  $('cfgBtn').addEventListener('click', (e) => { e.stopPropagation(); buzz(12); openCfg(); });
+  $('cfgClose').addEventListener('click', (e) => { e.stopPropagation(); closeCfg(); });
+  $('cfgStop').addEventListener('pointerdown', (e) => { e.stopPropagation(); emergencyStop(); });
+  cfgOv.addEventListener('click', (e) => { if (e.target === cfgOv) closeCfg(); });
+  togAuto.addEventListener('click', () => { autoApply = !autoApply; applyToggleUI(); buzz(8); });
+  togSliders.addEventListener('click', () => { showSliders = !showSliders; applyToggleUI(); buzz(8); });
+  cfgSearch.addEventListener('input', renderVisibleCards);
+
+  actApply.addEventListener('click', () => {
+    const payload = {};
+    const keysToSend = dirtyKeys.size ? Array.from(dirtyKeys) : Object.keys(paramVals);
+    keysToSend.forEach((k) => {
+      if (paramVals[k] !== undefined && !isNaN(paramVals[k])) payload[k] = paramVals[k];
+    });
+    if (Object.keys(payload).length) pushParams(payload);
+  });
+  $('actSave').addEventListener('click', () => postAction('save', 'SAVED'));
+  $('actStand').addEventListener('click', () => postAction('preset_standstill', 'STANDSTILL'));
+  $('actBal').addEventListener('click', () => postAction('preset_balanced', 'BALANCED'));
+  $('actZeroY').addEventListener('click', () => postAction('zero_yaw', 'YAW ZEROED'));
+  $('actRstLk').addEventListener('click', () => postAction('reset_leak', 'LEAK RESET'));
+  $('actReset').addEventListener('click', () => {
+    if (confirm('Restore all 72 parameters to firmware defaults and clear NVS?')) {
+      postAction('reset', 'DEFAULTS');
+    }
+  });
 
   // 33 Hz real-time WebSocket loop + instant zeroing on app switch/sleep
   setInterval(() => sendControl(false), 30);

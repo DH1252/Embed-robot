@@ -1,5 +1,6 @@
 set(srcs
         "main.c"
+        "robot_params.cpp"
         "wifi_gamepad.cpp"
         "sketch.cpp"
         "hw_test.cpp")

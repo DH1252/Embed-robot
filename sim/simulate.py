@@ -89,16 +89,14 @@ MAX_YAW_VOLTS = 3.50
 MAX_YAW_INT_RAD = 1.50
 MAX_YAW_HOLD_INT = 0.80   # Heading-lock integral anti-windup clamp (rad*s -> up to 2.8 V trim)
 YAW_RAD_PER_TICK_DIFF = METERS_PER_TICK / (2.0 * HALF_TRACK_M)
-YAW_KF_Q_ANGLE = 1.0e-5   # Yaw angle process noise (rad^2/s)
-YAW_KF_Q_BIAS = 1.0e-5    # Live Z-gyro bias drift tracking (rad^2/s^3)
-YAW_KF_R_BASE = 0.02      # Standstill encoder heading variance (rad^2, backlash-smooth)
-YAW_KF_R_DYN = 2.0        # Dynamic variance inflation during standstill rocking
-YAW_ENC_VEL_MAX = 0.12    # Max |vel| (m/s) for standstill encoder yaw fusion
-YAW_ENC_ACC_MAX = 2.5     # Max |a_axle| (m/s^2) for standstill encoder yaw fusion
-YAW_ENC_UNLOCK_VEL = 0.22 # Unlock encoder anchor on hard shove (wheel-skid guard)
-YAW_ENC_UNLOCK_ACC = 4.0  # Unlock encoder anchor on hard acceleration impact
-YAW_ENC_LOCK_RATE = 0.10  # Lock encoder anchor once turn brake settles (< ~5.7 deg/s)
-YAW_ENC_LOCK_FALLBACK_TICKS = 160  # 0.40 s failsafe lock if large gyro bias prevents settling
+YAW_KF_Q_BIAS = 1.0e-8       # Ultra-slow Z-gyro bias drift variance (rad^2/s^3)
+YAW_ZUPT_R_RATE = 0.04       # ZUPT stationary Z-gyro rate variance (rad^2/s^2)
+YAW_ZUPT_TICKS = 80          # 0.20 s at 400 Hz of dead-still encoders before ZUPT bias update
+YAW_ZUPT_THETADOT_MAX = 0.06 # Max |theta_dot| (rad/s) for ZUPT bias update
+YAW_ZUPT_GYRO_MAX = 0.06     # Max |gyr_y - bias| (rad/s) for ZUPT bias update
+YAW_ENC_RATE_WEIGHT = 0.85   # Max encoder-delta fusion weight at calm standstill (0 = pure gyro)
+YAW_ENC_VEL_MAX = 0.15       # Smooth fade-out ceiling on |vel| (m/s) for encoder-delta fusion
+YAW_ENC_THETADOT_MAX = 0.80  # Smooth fade-out ceiling on |theta_dot| (rad/s) for encoder-delta fusion
 
 V_BATT = 11.4
 R_BATT_INT = 0.20  # 3S 18650 pack internal resistance (Ohm) for realistic voltage sag
@@ -254,45 +252,36 @@ class AttitudeKalman:
 
 
 class YawKalman:
-    """Exact 2-state [yawAngle, yawGyroBias] Kalman filter from main/sketch.cpp."""
+    """Exact yaw estimator (800 Hz predict + 400 Hz encoder-delta fusion + ZUPT-only bias) from main/sketch.cpp."""
 
     def __init__(self) -> None:
-        self.Q_angle = YAW_KF_Q_ANGLE
-        self.Q_bias = YAW_KF_Q_BIAS
-        self.P11 = 2e-4
+        self.P_bias = 1e-5
         self.reset()
 
-    def reset(self, angle: float = 0.0, bias: float = 0.0, keep_p11: bool = False) -> None:
+    def reset(self, angle: float = 0.0, bias: float = 0.0, keep_p_bias: bool = False) -> None:
         self.angle = angle
         self.bias = bias
-        self.P00 = 1e-4
-        self.P01 = 0.0
-        self.P11 = max(self.P11, 1e-4) if keep_p11 else 2e-4
+        if not keep_p_bias:
+            self.P_bias = 1e-5
 
     def predict(self, gyro_yaw: float, dt: float) -> float:
         self.angle = wrap_pi(self.angle + dt * (gyro_yaw - self.bias))
         return self.angle
 
-    def update(self, enc_yaw: float, dt: float, r_meas: float = YAW_KF_R_BASE) -> float:
-        fp00 = self.P00 - dt * self.P01
-        fp01 = self.P01 - dt * self.P11
-        p00 = fp00 - dt * fp01 + self.Q_angle * dt
-        p01 = fp01
-        p11 = self.P11 + self.Q_bias * dt
-
-        inv_s = 1.0 / (p00 + r_meas)
-        k0 = p00 * inv_s
-        k1 = p01 * inv_s
-        y = wrap_pi(enc_yaw - self.angle)
-
-        self.angle = wrap_pi(self.angle + k0 * y)
-        self.bias = clamp(self.bias + k1 * y, -0.5, 0.5)
-
-        omk0 = 1.0 - k0
-        self.P00 = max(1e-12, omk0 * omk0 * p00 + k0 * k0 * r_meas)
-        self.P01 = omk0 * p01
-        self.P11 = clamp(p11 - k1 * p01, 1e-12, 1e-3)
+    def fuse_encoder_delta(self, d_enc_yaw: float, d_gyro_yaw: float, weight: float) -> float:
+        if weight > 0.0:
+            self.angle = wrap_pi(self.angle + weight * (d_enc_yaw - d_gyro_yaw))
         return self.angle
+
+    def step_bias_cov(self, dt: float) -> None:
+        self.P_bias = min(1e-3, self.P_bias + YAW_KF_Q_BIAS * dt)
+
+    def update_bias_zupt(self, gyro_yaw: float, dt: float) -> None:
+        self.step_bias_cov(dt)
+        inv_s = 1.0 / (self.P_bias + YAW_ZUPT_R_RATE)
+        kb = self.P_bias * inv_s
+        self.bias = clamp(self.bias + kb * (gyro_yaw - self.bias), -0.5, 0.5)
+        self.P_bias = clamp((1.0 - kb) * self.P_bias, 1e-10, 1e-3)
 
 
 class VelocityKalman:
@@ -547,11 +536,8 @@ class FirmwareController:
         self.yaw_hold_int = 0.0
         self.yaw_angle = 0.0
         self.yaw_ref = 0.0
-        self.yaw_rate_enc = 0.0
-        self.yaw_enc_locked = False
-        self.yaw_enc_ref_ticks_diff = 0
-        self.yaw_enc_lock_angle = 0.0
-        self.yaw_unlock_ticks = 0
+        self.yaw_gyro_step = 0.0
+        self.yaw_zupt_ticks = 0
         self.prev_cmd_yaw = 0.0
         self.was_driving = False
         self.settle_ticks = 0
@@ -594,9 +580,10 @@ class FirmwareController:
         acc_x = self.lpf_acc_x.step(in_acc_x)
         acc_z = self.lpf_acc_z.step(in_acc_z)
 
-        # 800 Hz 2-state Yaw KF predict from Z-gyro
+        # 800 Hz Yaw predict from Z-gyro
         yaw_rate = gyr_y - self.yaw_kf.bias
         if self.is_balancing:
+            self.yaw_gyro_step += yaw_rate * DT_IMU
             self.yaw_angle = self.yaw_kf.predict(gyr_y, DT_IMU)
 
         # Subtract encoder-derived axle acceleration from proper gravity and inflate R during accel/impacts
@@ -639,8 +626,29 @@ class FirmwareController:
         vel = self.vel_kf.update(pos, TS_CTRL)
         self.a_axle = 0.95 * self.a_axle + 0.05 * ((vel - self.prev_vel) / TS_CTRL)
         self.prev_vel = vel
-        yaw_rate_enc_raw = ((d_r - d_l) * METERS_PER_TICK) / (2.0 * HALF_TRACK_M * TS_CTRL)
-        self.yaw_rate_enc = 0.95 * self.yaw_rate_enc + 0.05 * yaw_rate_enc_raw
+        d_gyro_yaw = self.yaw_gyro_step
+        self.yaw_gyro_step = 0.0
+
+        # ZUPT-only Z-gyro bias update: adapt bias ONLY when both wheels are dead still for 0.20 s
+        zupt_still = (
+            d_l == 0
+            and d_r == 0
+            and abs(theta_dot) < YAW_ZUPT_THETADOT_MAX
+            and abs(gyr_y - self.yaw_kf.bias) < YAW_ZUPT_GYRO_MAX
+            and acc_z > 0.80 * GRAVITY
+        )
+        if zupt_still:
+            if self.yaw_zupt_ticks < YAW_ZUPT_TICKS:
+                self.yaw_zupt_ticks += 1
+            if self.yaw_zupt_ticks >= YAW_ZUPT_TICKS:
+                self.yaw_kf.update_bias_zupt(gyr_y, TS_CTRL)
+                self.yaw_gyro_bias = self.yaw_kf.bias
+                yaw_rate = gyr_y - self.yaw_kf.bias
+            else:
+                self.yaw_kf.step_bias_cov(TS_CTRL)
+        else:
+            self.yaw_zupt_ticks = 0
+            self.yaw_kf.step_bias_cov(TS_CTRL)
 
         # Disarm on pitch cutoff OR sustained sideways/upside-down fall (50 ms debounce on acc_z)
         if acc_z < 0.35 * GRAVITY:
@@ -653,12 +661,9 @@ class FirmwareController:
             self.total_ticks_l = 0
             self.total_ticks_r = 0
             self.v_ref = self.p_ref = self.pos_int = self.yaw_int = self.yaw_hold_int = 0.0
-            self.yaw_kf.reset(0.0, self.yaw_kf.bias, keep_p11=True)
-            self.yaw_angle = self.yaw_ref = self.yaw_rate_enc = 0.0
-            self.yaw_enc_locked = False
-            self.yaw_enc_ref_ticks_diff = 0
-            self.yaw_enc_lock_angle = 0.0
-            self.yaw_unlock_ticks = 0
+            self.yaw_kf.reset(0.0, self.yaw_kf.bias, keep_p_bias=True)
+            self.yaw_angle = self.yaw_ref = self.yaw_gyro_step = 0.0
+            self.yaw_zupt_ticks = 0
             self.prev_cmd_yaw = 0.0
             self.was_driving = False
             self.settle_ticks = 0
@@ -669,21 +674,19 @@ class FirmwareController:
             self.u_l = self.u_r = self.last_u_bal = self.last_u_yaw = 0.0
             return 0.0, 0.0
 
+        just_armed = False
         if not self.is_balancing and abs(theta) < REENGAGE_TILT_RAD and acc_z > 0.80 * GRAVITY:
             self.is_balancing = True
+            just_armed = True
             self.v_ref = 0.0
             self.p_ref = pos
             self.pos_int = 0.0
             self.yaw_int = 0.0
             self.yaw_hold_int = 0.0
-            self.yaw_kf.reset(0.0, self.yaw_kf.bias, keep_p11=True)
+            self.yaw_kf.reset(0.0, self.yaw_kf.bias, keep_p_bias=True)
             self.yaw_angle = 0.0
             self.yaw_ref = 0.0
-            self.yaw_rate_enc = 0.0
-            self.yaw_enc_locked = False
-            self.yaw_enc_ref_ticks_diff = 0
-            self.yaw_enc_lock_angle = 0.0
-            self.yaw_unlock_ticks = 0
+            self.yaw_gyro_step = 0.0
             self.was_driving = False
             self.settle_ticks = 0
             self.settle_peak_v = 0.0
@@ -741,33 +744,19 @@ class FirmwareController:
             elif abs(self.v_ref) > 0.01 or turning_in_place:
                 self.pos_int *= POS_INT_DRIVE_DECAY
 
-            # 400 Hz YawKalman standstill encoder-heading anchor (zero heading drift + live Z-gyro bias learning)
-            hard_disturbance = (
-                abs(vel) > YAW_ENC_UNLOCK_VEL
-                or abs(theta) > ATT_KF_LEAK_TILT_MAX
-                or abs(self.a_axle) > YAW_ENC_UNLOCK_ACC
-                or acc_z <= 0.80 * GRAVITY
-            )
-            if not holding_spot or turning_in_place or hard_disturbance:
-                self.yaw_enc_locked = False
-                self.yaw_unlock_ticks = 0
-            else:
-                calm_for_enc = abs(vel) < YAW_ENC_VEL_MAX and abs(self.a_axle) < YAW_ENC_ACC_MAX
-                if not self.yaw_enc_locked:
-                    if calm_for_enc:
-                        self.yaw_unlock_ticks += 1
-                        if abs(self.yaw_rate_enc) < YAW_ENC_LOCK_RATE or self.yaw_unlock_ticks >= YAW_ENC_LOCK_FALLBACK_TICKS:
-                            self.yaw_enc_ref_ticks_diff = self.total_ticks_r - self.total_ticks_l
-                            self.yaw_enc_lock_angle = self.yaw_kf.angle
-                            self.yaw_enc_locked = True
-                            self.yaw_unlock_ticks = 0
-                elif calm_for_enc:
-                    d_ticks_yaw = (self.total_ticks_r - self.total_ticks_l) - self.yaw_enc_ref_ticks_diff
-                    enc_yaw_meas = wrap_pi(self.yaw_enc_lock_angle + d_ticks_yaw * YAW_RAD_PER_TICK_DIFF)
-                    r_yaw = YAW_KF_R_BASE + YAW_KF_R_DYN * (vel * vel + 0.05 * self.a_axle * self.a_axle)
-                    self.yaw_angle = self.yaw_kf.update(enc_yaw_meas, TS_CTRL, r_yaw)
-                    self.yaw_gyro_bias = self.yaw_kf.bias
-                    yaw_rate = gyr_y - self.yaw_kf.bias
+            # 400 Hz smooth gyro + encoder-delta yaw fusion (no hard lock/unlock re-anchoring)
+            d_enc_yaw = (d_r - d_l) * YAW_RAD_PER_TICK_DIFF
+            if (
+                not just_armed
+                and holding_spot
+                and not turning_in_place
+                and abs(theta) < ATT_KF_LEAK_TILT_MAX
+                and acc_z > 0.80 * GRAVITY
+            ):
+                vel_factor = clamp(1.0 - abs(vel) / YAW_ENC_VEL_MAX, 0.0, 1.0)
+                tilt_rate_factor = clamp(1.0 - abs(theta_dot) / YAW_ENC_THETADOT_MAX, 0.0, 1.0)
+                enc_weight = YAW_ENC_RATE_WEIGHT * vel_factor * tilt_rate_factor
+                self.yaw_angle = self.yaw_kf.fuse_encoder_delta(d_enc_yaw, d_gyro_yaw, enc_weight)
 
             yaw_limit = min(MAX_YAW_VOLTS, max(0.0, V_BATT - abs(u_bal)))
             if abs(cmd_yaw) >= 1e-4:
