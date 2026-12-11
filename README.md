@@ -245,4 +245,4 @@ Berdasarkan perancangan dan implementasi sistem pada dokumentasi teknis, terdapa
 
 ### Tautan Video Demonstrasi
 
-* **Link Video Uji Coba Robot:** `[Tempelkan Tautan Google Drive / YouTube Video Demo di Sini]`
+* **Link Video Uji Coba Robot:** `[https://drive.google.com/drive/folders/1pQ2NnrX40hpPveagzZPtPQCFKX86ePEn?usp=sharing]`
