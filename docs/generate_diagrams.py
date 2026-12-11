@@ -231,7 +231,7 @@ def build_control_block_diagram(out_path: Path) -> None:
     draw_sheet_frame(
         ax, W, H,
         title="ESP32-S3 SELF-BALANCING ROBOT: CONTROL BLOCK DIAGRAM",
-        subtitle="Core 1: 800 Hz Estimation / 400 Hz LQI + Yaw  |  Core 0: Wi-Fi WS + INA226",
+        subtitle="Core 1: 800 Hz Attitude + ZUPT Yaw / 400 Hz LQI  |  Core 0: Wi-Fi WS + Params + INA226",
         rev="main/sketch.cpp",
     )
 
@@ -254,10 +254,10 @@ def build_control_block_diagram(out_path: Path) -> None:
                 fontsize=7.6, fontweight="bold", color=dc, family=FONT_MONO, zorder=2)
 
     # ---- CORE 0 BLOCKS ----
-    draw_tech_block(ax, 4.0, 47.4, 19.0, 6.8, "Browser Gamepad UI",
-                    "http://192.168.4.1\nTouch sticks, triggers, WASD\n33 Hz cmd / 20 Hz HUD", ec=NET_BUS)
-    draw_tech_block(ax, 28.4, 47.4, 22.8, 6.8, "Wi-Fi SoftAP + WebSocket",
-                    "AP: BalanceBot (TCP_NODELAY)\nFrames: C,v,y and E-stop S\n350 ms dead-man timeout", ec=NET_BUS)
+    draw_tech_block(ax, 4.0, 47.4, 19.0, 6.8, "Browser Gamepad + Tune UI",
+                    "http://192.168.4.1\nTouch sticks, triggers, WASD\n72-param live tuner + NVS", ec=NET_BUS)
+    draw_tech_block(ax, 28.4, 47.4, 22.8, 6.8, "Wi-Fi SoftAP + HTTP/WS",
+                    "AP: BalanceBot (TCP_NODELAY)\n/ws: C,v,y & S (350 ms WDT)\n/api/params: Core 0 LQI/LPF", ec=NET_BUS)
     draw_tech_block(ax, 57.0, 47.4, 19.2, 6.8, "INA226 Bus Monitor",
                     "I2C0 (GPIO 41/42, 0x40)\n20 Hz vBatt LPF (alpha=0.2)\nLow-batt fault < 9.9 V (1.5 s)", ec=NET_BUS)
     draw_tech_block(ax, 81.0, 47.4, 19.0, 6.8, "Telemetry Output",
@@ -278,9 +278,9 @@ def build_control_block_diagram(out_path: Path) -> None:
     draw_tech_block(ax, 4.0, 27.0, 18.2, 6.3, "Gravity Comp & Dyn R",
                     "axG = accX - aAxle*cos(th)\nazG = accZ - aAxle*sin(th)\nrMeas = 0.08 + 18*(a^2+e^2)\naccAng = atan2(-axG, azG)",
                     ec=NET_SIG, body_size=6.8, mono_body=True)
-    draw_tech_block(ax, 26.2, 27.0, 18.8, 6.3, "Z-Gyro Heading Integrator",
-                    "yawRate = gyrY - bY\npsi = wrapPi(psi + yawRate*dt)\nStandstill bias track\nvia encoder yawRateEnc",
-                    ec=NET_SIG, body_size=6.8, mono_body=True)
+    draw_tech_block(ax, 26.2, 27.0, 18.8, 6.3, "Yaw Estimator (ZUPT + Fusion)",
+                    "800 Hz: psi += dt*(gyrY - bY)\n400 Hz: + w*(dEncYaw - dGyro)\nw <= 0.85 (fades |v|, |thD|)\nZUPT bY: dL=dR=0 (0.2 s, Q=1e-8)",
+                    ec=NET_SIG, body_size=6.4, mono_body=True)
 
     draw_tech_block(ax, 4.0, 18.8, 41.0, 6.0, "3-State Attitude Kalman Filter (800 Hz, Joseph-Form 6-Float P)",
                     "State x = [ theta,  b_p,  leak ]    |    Predict: theta += dt*(gyrP - b_p - leak*yawRate)\n"
@@ -319,8 +319,8 @@ def build_control_block_diagram(out_path: Path) -> None:
                     ec=INK, body_size=6.8, mono_body=True)
 
     draw_tech_block(ax, 50.0, 18.8, 19.8, 6.0, "2-State Velocity KF (400 Hz)",
-                    "encPos = 0.5*(tL + tR)*m/tick\np = encPos + R_wheel*theta\nOutputs: pos, vel, aAxle, wYawEnc",
-                    ec=NET_SIG, body_size=6.7, mono_body=True)
+                    "encPos = 0.5*(tL + tR)*m/tick\np = encPos + R_wheel*theta\nOutputs: pos, vel, aAxle\ndEncYaw = (dR - dL)*rad/tick",
+                    ec=NET_SIG, body_size=6.6, mono_body=True)
     draw_tech_block(ax, 74.8, 18.8, 22.8, 6.0, "Failsafe & Arm Supervisor",
                     "Disarm (STBY=LOW) when:\n|th|>37 deg | accZ<0.35g (50 ms)\nVb<9.9 V (1.5 s) | IMU timeout\nRe-arm upright (<8.6 deg, >0.8g)",
                     fc="#FEF2F2", ec=NET_WARN, body_size=6.8, mono_body=True)
@@ -396,7 +396,11 @@ def build_control_block_diagram(out_path: Path) -> None:
     draw_wire(ax, [(51.8, 10.6), (48.2, 10.6)], color=INK, lw=1.4, label="tau_L,R", label_pos=(50.0, 11.55), label_bg=GRID_BG, mono=True)
     draw_wire(ax, [(27.2, 10.6), (23.4, 10.6)], color=NET_SIG, lw=1.4, label="w_L,R", label_pos=(25.3, 11.55), label_bg=GRID_BG, mono=True)
     draw_wire(ax, [(21.2, 13.7), (21.2, 15.85), (60.7, 15.85), (60.7, 18.8)], color=NET_SIG, lw=1.35,
-              label="dL, dR ticks (400 Hz)", label_pos=(44.5, 15.85), label_bg=PAPER, mono=True)
+              label="dL, dR ticks (400 Hz)", label_pos=(33.5, 15.85), label_bg=PAPER, mono=True)
+    # Branch dL, dR -> Yaw Estimator (400 Hz encoder-delta fusion & ZUPT gate)
+    draw_dot(ax, 45.9, 15.85, NET_SIG)
+    draw_wire(ax, [(45.9, 15.85), (45.9, 32.1), (45.0, 32.1)], color=NET_SIG, ls="--", lw=1.25,
+              label="dEncYaw, ZUPT", label_pos=(52.8, 15.85), label_bg=PAPER, mono=True)
     draw_wire(ax, [(37.7, 7.5), (37.7, 4.2), (1.95, 4.2), (1.95, 39.35), (4.0, 39.35)], color=NET_SIG, ls="--", lw=1.25,
               label="Physical chassis pitch, accel, yaw", label_pos=(19.0, 4.2), label_bg=PAPER)
 

@@ -79,6 +79,7 @@ Firmware membagi tugas ke kedua inti ESP32-S3 agar lalu lintas jaringan tidak me
 * Core 1 (`controlTask`, prioritas `configMAX_PRIORITIES - 4`) melayani interupsi data-ready `INT1` BMI160 pada 800 Hz, menjalankan filter biquad Butterworth dan Attitude Kalman Filter 3-state pada 800 Hz, lalu melakukan desimasi 2:1 ke 400 Hz untuk pembacaan encoder PCNT, pembaruan Velocity dan Yaw Kalman Filter, kendali keseimbangan LQI 5-state, kendali yaw, dan keluaran PWM TB6612FNG.
 * Core 0 menjalankan server HTTP/WebSocket Wi-Fi SoftAP (`BalanceBot`, `192.168.4.1`, modem sleep nonaktif, `TCP_NODELAY` aktif) dan task `loop()` Arduino. Task ini mengambil perintah gamepad pada 100 Hz, membaca tegangan baterai INA226 pada 20 Hz, dan mengirim telemetri serial serta WebSocket pada 20 Hz.
 * Kedua inti bertukar struct `ControlCmd` dan `Telemetry` dengan proteksi spinlock (`portMUX_TYPE`). Core 1 memegang bus I2C1 dan Core 0 memegang bus I2C0.
+![Blok Diagram](docs/control_block_diagram.png)
 
 ### 4b. Skematik rangkaian dan tabel pinout
 
@@ -90,6 +91,7 @@ Arus dari paket baterai 3S 18650 (`9.9-12.6 V`) melewati sakelar utama (`SW1`) d
 2. Jalur daya logika (`+5V_REG` -> `+3.3V`): konverter buck 5 V (`>= 2 A`) menurunkan `+12V_BUS` menjadi `5.0 V` untuk pin `5V (VIN)` ESP32-S3. Regulator 3.3 V pada papan ESP32-S3 kemudian menyuplai pin `+` BMI160, `VCC` INA226, `VCC` TB6612FNG, dan kedua sensor Hall encoder.
 
 Penyuplaian DFRobot Gravity BMI160 dari rel `3.3 V` menjaga pull-up level-shifter I2C tetap pada `3.3 V` sehingga pin ESP32-S3 aman dari tegangan 5 V. Semua jalur balik ground (negatif baterai, `GND` buck, `GND` ESP32-S3, `GND/PGND` TB6612FNG, `GND` INA226, `-` BMI160, dan `GND` encoder) bertemu pada satu titik star ground.
+![Skematik](docs/wiring_schematic.png)
 
 #### Tabel pinout lengkap (14 GPIO)
 

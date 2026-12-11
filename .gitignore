@@ -64,3 +64,5 @@ ui_*.h
 
 # Vagrant stuff
 .vagrant
+.agents
+skills-lock.json
