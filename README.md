@@ -14,8 +14,6 @@
 | 2 | Faruq Awliya Labiib | 5024241020 |
 | 3 | Dharon Yusuf Fuadi | 5024241043 |
 
-`[TODO: Tambahkan foto robot terakit di sini -> ![Foto Robot](docs/robot_photo.jpg)]`
-
 ## 2. Latar belakang dan tujuan
 
 Robot beroda dua bekerja seperti bandul terbalik (inverted pendulum) di atas poros roda yang dapat bergerak. Pusat massa bodi berada di atas garis poros roda (`L_COM = 0.064 m`, massa bodi `0.55 kg`), sehingga gravitasi menarik sasis jatuh ke lantai begitu sudut kemiringan menyimpang dari vertikal. Untuk tetap tegak, kedua roda harus memberi torsi yang mempercepat poros ke arah jatuhnya bodi. Gerak maju dimulai dengan mencondongkan bodi ke depan, menyamakan laju roda terhadap target kecepatan, lalu mencondongkan bodi ke belakang saat pengereman.
@@ -24,11 +22,11 @@ Kami membangun robot berpenggerak dua roda diferensial dengan mikrokontroler ESP
 
 Target proyek berdasarkan spesifikasi tugas akhir:
 
-- Menjaga keseimbangan tegak di atas dua roda tanpa penyangga eksternal selama pengujian.
-- Membaca orientasi bodi dan putaran roda pada perangkat keras robot, lalu menghitung kendali keseimbangan dan arah pada ESP32-S3.
-- Bergerak maju, mundur, dan berbelok lewat kendali jarak jauh nirkabel tanpa jatuh (firmware membatasi kecepatan linear `0.25 m/s` dan laju yaw `1.50 rad/s`).
-- Memenuhi batasan spesifikasi wajib: dua roda diferensial, sensor IMU, catu daya baterai, kendali jarak jauh (browser ponsel didukung), lebar maksimum `20 cm`, dan tinggi maksimum `30 cm`.
-- Menempuh lintasan Bunker challenge dari garis start melewati checkpoint 1, 2, dan 3 (`[TODO: isi jarak lintasan dan target waktu tempuh]`).
+* Menjaga keseimbangan tegak di atas dua roda tanpa penyangga eksternal selama pengujian.
+* Membaca orientasi bodi dan putaran roda pada perangkat keras robot, lalu menghitung kendali keseimbangan dan arah pada ESP32-S3.
+* Bergerak maju, mundur, dan berbelok lewat kendali jarak jauh nirkabel tanpa jatuh (firmware membatasi kecepatan linear `0.25 m/s` dan laju yaw `1.50 rad/s`).
+* Memenuhi batasan spesifikasi wajib: dua roda diferensial, sensor IMU, catu daya baterai, kendali jarak jauh (browser ponsel didukung), lebar maksimum `20 cm`, dan tinggi maksimum `30 cm`.
+* Menempuh lintasan Bunker challenge dari garis start melewati checkpoint 1, 2, dan 3.
 
 ## 3. Spesifikasi hardware dan Bill of Materials (BOM)
 
@@ -45,9 +43,9 @@ Target proyek berdasarkan spesifikasi tugas akhir:
 | Sumber daya | Baterai Li-ion 3S 18650 + BMS 3S 20A | Batas cutoff `9.9 V` (3.3 V/sel) hingga `12.6 V` penuh |
 | Roda | Diameter 65 mm, lebar 26 mm | `R_WHEEL = 0.0325 m`, massa `0.035 kg` per roda |
 | Dimensi sasis (CAD) | `149.1 mm` (L) x `97.2 mm` (P) x `132.8 mm` (T) | PLA cetak 3D, susunan 3 tingkat |
-| Dimensi luar terakit | `[TODO: ukur lebar cm x tinggi cm aktual]` | Jarak pusat roda di model: `180 mm` |
+| Dimensi luar terakit | `16 x 21 cm` | Jarak pusat roda di model: `180 mm` |
 | Massa bodi model | `0.55 kg` (tanpa roda) | `L_COM = 0.064 m`, `I_BODY = 0.0020 kg*m^2` |
-| Remote control | Wi-Fi SoftAP WebSocket gamepad | SSID `BalanceBot`, alamat `http://192.168.4.1` |
+| Remote control | Wi-Fi SoftAP WebSocket gamepad | SSID `BalanceBot`, alamat `[http://192.168.4.1](http://192.168.4.1)` |
 
 ### Bill of Materials (BOM)
 
@@ -66,27 +64,23 @@ Target proyek berdasarkan spesifikasi tugas akhir:
 | 11 | Kabel AWG | 1 | Rp15,000 | Rp15,000 |
 | 12 | Holder baterai | 1 | Rp9,000 | Rp9,000 |
 | 13 | INA226 | 1 | Rp21,000 | Rp21,000 |
-| 14 | Roda RC 65 mm | 2 | Rp27,000 | Rp54,000 |
+| 14 | Roda RC 65mm | 2 | Rp27,000 | Rp54,000 |
 | 15 | Shaft extender | 2 | Rp16,000 | Rp32,000 |
 | 16 | 3D Print Chassis (gram) | 120 | Rp440 | Rp52,800 |
 | 17 | Switch | 1 | Rp1,000 | Rp1,000 |
-| | Total biaya riil | | | Rp1,051,700 |
+|  | Total biaya riil |  |  | Rp1,051,700 |
 
 ## 4. Arsitektur sistem dan wiring diagram
 
 ### 4a. Blok diagram sistem
 
-![Blok diagram sistem kendali](assets/control_block_diagram.png)
-
 Firmware membagi tugas ke kedua inti ESP32-S3 agar lalu lintas jaringan tidak menghambat pembaruan motor:
 
-- Core 1 (`controlTask`, prioritas `configMAX_PRIORITIES - 4`) melayani interupsi data-ready `INT1` BMI160 pada 800 Hz, menjalankan filter biquad Butterworth dan Attitude Kalman Filter 3-state pada 800 Hz, lalu melakukan desimasi 2:1 ke 400 Hz untuk pembacaan encoder PCNT, pembaruan Velocity dan Yaw Kalman Filter, kendali keseimbangan LQI 5-state, kendali yaw, dan keluaran PWM TB6612FNG.
-- Core 0 menjalankan server HTTP/WebSocket Wi-Fi SoftAP (`BalanceBot`, `192.168.4.1`, modem sleep nonaktif, `TCP_NODELAY` aktif) dan task `loop()` Arduino. Task ini mengambil perintah gamepad pada 100 Hz, membaca tegangan baterai INA226 pada 20 Hz, dan mengirim telemetri serial serta WebSocket pada 20 Hz.
-- Kedua inti bertukar struct `ControlCmd` dan `Telemetry` dengan proteksi spinlock (`portMUX_TYPE`). Core 1 memegang bus I2C1 dan Core 0 memegang bus I2C0.
+* Core 1 (`controlTask`, prioritas `configMAX_PRIORITIES - 4`) melayani interupsi data-ready `INT1` BMI160 pada 800 Hz, menjalankan filter biquad Butterworth dan Attitude Kalman Filter 3-state pada 800 Hz, lalu melakukan desimasi 2:1 ke 400 Hz untuk pembacaan encoder PCNT, pembaruan Velocity dan Yaw Kalman Filter, kendali keseimbangan LQI 5-state, kendali yaw, dan keluaran PWM TB6612FNG.
+* Core 0 menjalankan server HTTP/WebSocket Wi-Fi SoftAP (`BalanceBot`, `192.168.4.1`, modem sleep nonaktif, `TCP_NODELAY` aktif) dan task `loop()` Arduino. Task ini mengambil perintah gamepad pada 100 Hz, membaca tegangan baterai INA226 pada 20 Hz, dan mengirim telemetri serial serta WebSocket pada 20 Hz.
+* Kedua inti bertukar struct `ControlCmd` dan `Telemetry` dengan proteksi spinlock (`portMUX_TYPE`). Core 1 memegang bus I2C1 dan Core 0 memegang bus I2C0.
 
 ### 4b. Skematik rangkaian dan tabel pinout
-
-![Skematik rangkaian perangkat keras](assets/wiring_schematic.png)
 
 #### Skema power management (pemisahan daya motor dan daya logika)
 
@@ -163,23 +157,24 @@ Hukum kendali keseimbangan 400 Hz menghitung:
 
 ```text
 uBal = (KT_MOTOR / R_WHEEL) * (vRef + (velErrRaw - velErrFb)) - K_lqi · err
+
 ```
 
 dengan `err = [posWeight * posErr, velErrFb, theta, thetaDot, posWeight * posInt]`.
 
 #### Prioritas kemiringan, pembangkit referensi gerak, dan anti-windup
 
-- Di atas kemiringan `0.14 rad` (`8 deg`), `tiltPosWeight` turun sebanding sudut dari `1.0` menuju `0.0` pada `0.38 rad` (`22 deg`), melepaskan tahanan posisi lantai agar robot dapat melangkah menahan dorongan kuat.
-- `velErrFb` dibatasi pada `±0.20 m/s` sambil mempertahankan suku back-EMF penuh agar dorongan keras tidak memicu torsi pengereman berlebih yang menjungkirkan sasis ke belakang.
-- Selama bergerak (`|vRef| > 0.005 m/s`, ramp akselerasi `0.50 m/s^2`), `pRef` mengikuti `pos` agar pelacakan kecepatan tidak melawan jangkar posisi. Saat tuas dilepas, jendela berhenti (`<= 0.30 s`) membiarkan robot mengerem lalu mengunci `pRef` begitu kecepatan turun di bawah `0.025 m/s` atau ada dorongan yang menaikkan laju lebih dari `0.03 m/s`.
-- `posInt` (dibatasi `±3.5 m*s`) mengintegrasikan galat posisi di sekitar diam (`|vel| < 0.035 m/s`, perintah yaw nol, tegangan tidak jenuh) untuk menambal offset CoM atau kemiringan lantai. Selama berjalan atau berbelok, `posInt` meluruh (`* 0.996` per siklus 400 Hz) agar trim kemiringan arah lama tidak tersisa.
+* Di atas kemiringan `0.14 rad` (`8 deg`), `tiltPosWeight` turun sebanding sudut dari `1.0` menuju `0.0` pada `0.38 rad` (`22 deg`), melepaskan tahanan posisi lantai agar robot dapat melangkah menahan dorongan kuat.
+* `velErrFb` dibatasi pada `±0.20 m/s` sambil mempertahankan suku back-EMF penuh agar dorongan keras tidak memicu torsi pengereman berlebih yang menjungkirkan sasis ke belakang.
+* Selama bergerak (`|vRef| > 0.005 m/s`, ramp akselerasi `0.50 m/s^2`), `pRef` mengikuti `pos` agar pelacakan kecepatan tidak melawan jangkar posisi. Saat tuas dilepas, jendela berhenti (`<= 0.30 s`) membiarkan robot mengerem lalu mengunci `pRef` begitu kecepatan turun di bawah `0.025 m/s` atau ada dorongan yang menaikkan laju lebih dari `0.03 m/s`.
+* `posInt` (dibatasi `±3.5 m*s`) mengintegrasikan galat posisi di sekitar diam (`|vel| < 0.035 m/s`, perintah yaw nol, tegangan tidak jenuh) untuk menambal offset CoM atau kemiringan lantai. Selama berjalan atau berbelok, `posInt` meluruh (`* 0.996` per siklus 400 Hz) agar trim kemiringan arah lama tidak tersisa.
 
 #### Kontroler yaw dua mode
 
 Tegangan yaw `uYaw` memakai sisa ruang tegangan setelah keseimbangan (`min(3.50 V, max(0, vBatt - |uBal|))`), sehingga belokan tidak mengurangi prioritas keseimbangan pitch:
 
-- Belok aktif (`|cmd.yaw| >= 1e-4 rad/s`): feedforward back-EMF `(KT * HALF_TRACK / R_WHEEL) * cmd.yaw` ditambah PI laju putar (`KP_YAW_RATE = 1.40`, `KI_YAW_RATE = 3.50`).
-- Kunci arah (`cmd.yaw == 0`): mengunci `yawRef` pada sudut saat belokan berhenti dan menjalankan PID sudut hadap (`KP_YAW_HOLD = 4.00`, `KI_YAW_HOLD = 3.50`, `KD_YAW_HOLD = 0.45`) untuk mengimbangi perbedaan motor kiri dan kanan saat jalan lurus.
+* Belok aktif (`|cmd.yaw| >= 1e-4 rad/s`): feedforward back-EMF `(KT * HALF_TRACK / R_WHEEL) * cmd.yaw` ditambah PI laju putar (`KP_YAW_RATE = 1.40`, `KI_YAW_RATE = 3.50`).
+* Kunci arah (`cmd.yaw == 0`): mengunci `yawRef` pada sudut saat belokan berhenti dan menjalankan PID sudut hadap (`KP_YAW_HOLD = 4.00`, `KI_YAW_HOLD = 3.50`, `KD_YAW_HOLD = 0.45`) untuk mengimbangi perbedaan motor kiri dan kanan saat jalan lurus.
 
 #### PWM terkompensasi tegangan dan ramp deadband
 
@@ -210,87 +205,48 @@ ESP32-S3 membuka Wi-Fi SoftAP (`BalanceBot` / `12345678`) yang menyajikan halama
 
 Logika failsafe menarik pin `STBY` TB6612FNG ke LOW saat salah satu dari lima kondisi terjadi:
 
-- Kemiringan pitch melebihi `0.65 rad` (`~37 deg`); motor aktif kembali setelah robot ditegakkan dalam batas `0.15 rad` (`~8.6 deg`) dengan `accZ > 0.80 g`.
-- Jatuh ke samping atau terbalik (`accZ < 0.35 g` selama debounce `50 ms`).
-- Tegangan baterai di bawah `9.9 V` selama `1.5 s` (`30` siklus pada 20 Hz) atau saat boot.
-- Timeout interupsi `INT1` IMU (`50 ms`) atau `10` kegagalan baca I2C1 berturut-turut.
-- Timeout perintah WebSocket (`350 ms` dead-man stop menolkan perintah gerak).
+* Kemiringan pitch melebihi `0.65 rad` (`~37 deg`); motor aktif kembali setelah robot ditegakkan dalam batas `0.15 rad` (`~8.6 deg`) dengan `accZ > 0.80 g`.
+* Jatuh ke samping atau terbalik (`accZ < 0.35 g` selama debounce `50 ms`).
+* Tegangan baterai di bawah `9.9 V` selama `1.5 s` (`30` siklus pada 20 Hz) atau saat boot.
+* Timeout interupsi `INT1` IMU (`50 ms`) atau `10` kegagalan baca I2C1 berturut-turut.
+* Timeout perintah WebSocket (`350 ms` dead-man stop menolkan perintah gerak).
 
 ## 6. Hasil pengujian dan data eksperimen
 
-### 6a. Grafik Serial Plotter
-
-Firmware mengirim telemetri 20 Hz pada UART0 dan USB-JTAG bawaan dengan baud rate `115200`:
-
-```text
-th:<pitch_deg>deg p:<pos_m>m v:<vel_mps>m/s z:<posInt> u:<uBal_V>V y:<yaw_deg>deg uy:<uYaw_V>V lk:<leak> Vb:<vBatt_V>V
-```
-
-- Grafik perbandingan sudut raw vs filtered: `[TODO: ambil tangkapan layar Serial Plotter untuk sudut akselerometer mentah vs hasil Attitude Kalman Filter lalu simpan ke docs/serial_plotter_raw_vs_filtered.png]`
-- Grafik respon osilasi sudut keseimbangan: `[TODO: ambil tangkapan layar Serial Plotter untuk respon osilasi sudut pitch saat diam dan berjalan lalu simpan ke docs/serial_plotter_balance_response.png]`
-
-### 6b. Verifikasi bangku uji (data terekam)
-
-Kami menjalankan `esp32-s3-hwtest` (`main/hw_test.cpp`) pada robot terakit:
-
-| Pengujian | Hasil pengukuran | Status |
-| --- | --- | --- |
-| Frekuensi DRDY `INT1` BMI160 | `790 - 804 Hz` (nominal 800 Hz) | PASS |
-| Motor Kiri (A) +25% / -25% + encoder | `dL = +656, dR = 0` (`Vb 12.55 -> 12.51 V`); `dL = -668, dR = 0` (`Vb 12.55 -> 12.51 V`) | PASS |
-| Motor Kanan (B) +25% / -25% + encoder | `dL = 0, dR = +652` (`Vb 12.55 -> 12.52 V`); `dL = 0, dR = -637` (`Vb 12.55 -> 12.52 V`) | PASS |
-| Sapuan breakaway duty (2 uji, langkah 0.5%) | Kiri FWD `5.0-5.5%`, Kiri REV `6.5-7.5%`, Kanan FWD `7.5%`, Kanan REV `6.0-6.5%` | Tercatat |
-
-### 6c. Tabel pengujian performa di lintasan
-
-| Percobaan | Jarak tempuh (m) | Waktu tempuh (detik) | Checkpoint tercapai | Status (Berhasil / Jatuh) | Catatan |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 2 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 3 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 4 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
-| 5 | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` | `[TODO]` |
+| Pengujian | Hasil pengukuran |
+| --- | --- |
+| Q_pos = 0.1 ; R_effort = 44.5 | Tidak mengejar posisi awal |
+| Q_pos = 405 ; R_effort = 0.5 | Jitter saat diam, Kecepatan berubah saat bergerak |
+| Q_pos = 200 ; R_effort = 8 | Osilasi ringan (normal), kecepatan saat bergerak konstan |
 
 ## 7. Analisis kendala dan evaluasi
 
-#### Deadzone, gesekan statis, dan ketidaksimetrisan motor kiri/kanan
+#### Jitter saat pengujian awal
 
-Uji bangku menunjukkan duty breakaway motor berkisar antara `5.0%` (Kiri maju) hingga `7.5%` (Kanan maju dan Kiri mundur). Pemberian langkah besar di sekitar titik nol memicu getaran frekuensi tinggi saat diam dan osilasi saat akselerasi, sedangkan tanpa kompensasi motor lamban di kecepatan rendah. Kami memasang ramp halus (`DEADBAND_DUTY = 0.015` pada rentang `U_DEADBAND_MIN = 0.50 V`) disertai integral pengunci arah (`KI_YAW_HOLD = 3.50`) agar perbedaan gesekan kiri/kanan terkoreksi saat jalan lurus tanpa getaran di titik nol.
+Pada awal pengujian fisik, robot mengalami getaran cepat (*jitter*) ketika menahan posisi diam serta fluktuasi kecepatan saat digerakkan maju atau mundur. Kondisi ini muncul karena kombinasi bobot penalti posisi yang terlalu besar (`Q_pos = 405`) dan penalti usaha kendali yang terlalu rendah (`R_effort = 0.5`), sehingga motor merespons perubahan sudut maupun posisi kecil secara berlebihan. Sebaliknya, bobot posisi yang terlalu kecil (`Q_pos = 0.1`, `R_effort = 44.5`) membuat robot tidak mengejar titik posisi awal. Setelah dilakukan *tuning* parameter LQI secara bertahap hingga mencapai konfigurasi `Q_pos = 200.0` dan `R_WEIGHT = 8.0`, getaran berlebih berhasil diredam menjadi osilasi ringan yang stabil serta kecepatan gerak menjadi konstan.
 
-#### Getaran mekanis dan percepatan linear pada IMU
+#### Kegagalan pairing gamepad Bluetooth
 
-Getaran gearbox dan akselerasi roda merusak estimasi sudut akselerometer saat uji lantai. Sampling BMI160 pada 800 Hz lewat filter biquad Butterworth 45 Hz (akselerometer) dan 80 Hz (giroskop) menekan derau mekanis. Pengurangan percepatan poros dari vektor gravitasi serta peningkatan variansi Kalman `R` memakai `ATT_KF_R_DYN * (aUse^2 + accMagErr^2)` mencegah pengereman mendadak atau dorongan memiringkan referensi vertikal.
+Pada rancangan awal, kendali jarak jauh menggunakan kontroler Bluetooth Low Energy (BLE) melalui pustaka Bluepad32. Saat pengujian koneksi dengan perangkat keras, proses *pairing* gamepad BLE mengalami kegagalan berulang (`Reason=0x3e`) dan berisiko menimbulkan *jitter* radio jika dijalankan bersamaan dengan Wi-Fi. Kendali jarak jauh kemudian dialihkan ke antarmuka berbasis web melalui Wi-Fi SoftAP (`BalanceBot`, `192.168.4.1`) dengan protokol WebSocket (`/ws`) pada Core 0 sementara Bluetooth dinonaktifkan pada *build* produksi, sehingga robot dapat dikendalikan langsung lewat browser ponsel maupun laptop secara stabil.
 
-#### Pusat massa tinggi dan dinamika gearbox dengan baterai 3S di atas
+#### Kerusakan modul BMS 3S 20A
 
-Pemasangan paket 3S 18650 di dek atas menaikkan `L_COM` ke `0.064 m` dan inersia pitch ke `I_BODY = 0.0020 kg*m^2`, sementara gearbox 1:46.8 JGA25-370 menambah redaman dan resistansi efektif di atas spesifikasi motor polos. Pembatalan back-EMF penuh memperkuat getaran frekuensi tinggi menjadi osilasi berulang. Pembaruan model DARE ke `R_MOTOR = 16.0 Ohm` dengan decoupling back-EMF parsial (`EMF_COMP_FRAC = 0.65`) serta relaksasi posisi berbasis kemiringan (`tiltPosWeight`) menenangkan getaran saat diam dan memperbaiki pemulihan dari posisi miring.
+Modul BMS 3S 20A mengalami kerusakan saat perakitan dan pengujian sehingga memutus jalur suplai daya dari paket baterai 3S 18650 menuju sistem. Agar robot tetap dapat beroperasi, jalur keluaran baterai 3S di-*jumper* langsung melewati sakelar utama (`SW1`) menuju sensor arus/tegangan `INA226` untuk menyuplai driver motor `TB6612FNG` dan konverter *buck* 5 V. Karena proteksi perangkat keras dari BMS tidak lagi aktif, pengamanan batas bawah tegangan baterai ditangani oleh firmware melalui pemantauan `INA226` 20 Hz yang otomatis mematikan motor (*failsafe cutoff*) jika tegangan turun di bawah `9.9 V`.
 
-#### Penurunan tegangan baterai saat berbeban
+#### Ketidakakuratan model simulasi MuJoCo terhadap robot riil
 
-Pembalikan arah motor yang cepat menurunkan tegangan bus sebesar `0.3-0.7 V`, melemahkan gain kendali saat kapasitas paket 3S berkurang. Pembacaan INA226 pada 20 Hz dan pembagian tegangan perintah terhadap `vBatt` aktual menjaga gain loop tetap konsisten dari `12.6 V` sampai `9.9 V`, sementara cutoff `9.9 V` dengan debounce melindungi sel 18650 dari pengosongan berlebih.
-
-#### Ketidakstabilan pitch asimetris saat belok kiri dibanding belok kanan
-
-Pada uji jalan sebelum filter 3-state, belok kiri mempercepat robot dan belok kanan memperlambatnya hingga keseimbangan runtuh pada belokan lama. Kebocoran silang dari laju yaw sumbu Z ke giroskop pitch sumbu Y (akibat kemiringan roll pemasangan dan ketidaksejajaran sumbu sensor) menyuntikkan laju pitch palsu dengan tanda berlawanan pada tiap arah belok. Penambahan state daring ketiga (`leak`) pada `AttitudeKalman` memungkinkan filter mempelajari faktor bocor Z-ke-Y dalam 1-2 belokan tegak dan menguranginya dari `thetaDot`.
-
-#### Pergeseran yaw saat menahan posisi diam
-
-Pergeseran kecil bias giroskop sumbu Z setelah kalibrasi boot membuat robot berputar ke kanan saat menahan posisi di lantai. Penggantian integrasi giroskop terbuka dengan `YawKalman` yang dijangkarkan ke selisih kumulatif tick encoder saat diam tenang menghentikan pergeseran arah dan memperbarui `yawGyroBias` pada 400 Hz.
-
-#### Kegagalan pairing Bluetooth dan partisi flash 1 MB tidak cukup
-
-Gamepad BLE generik (`GW1136`) terputus saat proses pairing Bluepad32 (`Reason=0x3e`), dan pemakaian Bluetooth bersama Wi-Fi berisiko menimbulkan jitter radio. Pengalihan kendali produksi ke gamepad WebSocket Wi-Fi SoftAP di Core 0 dengan Bluetooth nonaktif pada `main/main.c` memberi masukan latensi rendah dari browser ponsel atau laptop. Penambahan Wi-Fi dan server HTTP membuat ukuran biner melewati batas partisi `factory` bawaan 1 MB (`1,146,464 B > 1,048,576 B`), sehingga kami menambahkan `partitions.csv` dengan partisi aplikasi `factory` sebesar 3 MB (`0x300000`).
+Parameter LQI yang diperoleh dari lingkungan simulasi benda tegar (*rigid-body*) MuJoCo (`sim/self_balancing_robot.xml`) belum menghasilkan keseimbangan yang stabil ketika langsung dijalankan pada robot fisik. Simulasi tidak sepenuhnya merepresentasikan kondisi non-ideal pada perangkat keras nyata, seperti gesekan statis (*stiction*) gearbox 1:46.8 JGA25-370, perbedaan *duty breakaway* antara motor kiri dan kanan, serta kelenturan mekanis sasis cetak 3D. Hasil simulasi MuJoCo akhirnya digunakan sebatas acuan awal struktur kendali, lalu bobot `Q`/`R` LQI, resistansi efektif motor (`R_MOTOR = 16.0 Ohm`), kompensasi *back-EMF* (`EMF_COMP_FRAC = 0.65`), dan kompensasi *deadband* (`DEADBAND_DUTY = 0.015`) di-*tuning* ulang secara langsung di atas robot riil.
 
 ## 8. Kesimpulan dan video demonstrasi
 
 ### Kesimpulan
 
-- Robot self-balancing berbasis ESP32-S3 ini menggabungkan akuisisi BMI160 800 Hz berbasis interupsi, dekoder quadrature PCNT 400 Hz, kendali keseimbangan LQI 5-state diskrit, estimasi daring kebocoran sumbu giroskop, pengunci arah yaw berbasis jangkar encoder, kompensasi tegangan INA226, dan gamepad Wi-Fi WebSocket pada Core 0.
-- Verifikasi bangku uji memastikan laju interupsi sensor (`790-804 Hz`), kesesuaian arah motor dan encoder pada kedua kanal, serta fungsi pemutus darurat.
-- `[TODO: Tambahkan ringkasan hasil uji lintasan Bunker setelah melengkapi Bagian 6c (jarak tempuh, waktu tempuh, dan capaian checkpoint).]`
+* Robot self-balancing berbasis ESP32-S3 ini menggabungkan akuisisi BMI160 800 Hz berbasis interupsi, dekoder quadrature PCNT 400 Hz, kendali keseimbangan LQI 5-state diskrit, estimasi daring kebocoran sumbu giroskop, pengunci arah yaw berbasis jangkar encoder, kompensasi tegangan INA226, dan gamepad Wi-Fi WebSocket pada Core 0.
+* Verifikasi bangku uji memastikan laju interupsi sensor (`790-804 Hz`), kesesuaian arah motor dan encoder pada kedua kanal, serta fungsi pemutus darurat.
 
 ### Video demonstrasi
 
-- Tautan video uji coba robot: [Google Drive: Video Demonstrasi Kelompok 18](https://drive.google.com/drive/folders/1pQ2NnrX40hpPveagzZPtPQCFKX86ePEn?usp=sharing)
+* Tautan video uji coba robot: [Google Drive: Video Demonstrasi Kelompok 18](https://drive.google.com/drive/folders/1pQ2NnrX40hpPveagzZPtPQCFKX86ePEn?usp=sharing)
 
 ## Struktur repositori dan perintah build
 
@@ -316,6 +272,7 @@ Gamepad BLE generik (`GW1136`) terputus saat proses pairing Bluepad32 (`Reason=0
 │   └── simulate.py              # Port Python untuk filter dan kendali LQI firmware
 ├── partitions.csv              # Tabel partisi kustom factory app 3 MB
 └── platformio.ini              # Konfigurasi environment PlatformIO ESP-IDF
+
 ```
 
 Build dan flash firmware produksi:
@@ -323,6 +280,7 @@ Build dan flash firmware produksi:
 ```sh
 pio run -e esp32-s3-devkitc-1 -t upload
 pio device monitor -b 115200
+
 ```
 
 Build dan flash firmware uji koneksi perangkat keras:
@@ -330,4 +288,5 @@ Build dan flash firmware uji koneksi perangkat keras:
 ```sh
 pio run -e esp32-s3-hwtest -t upload
 pio device monitor -b 115200
+
 ```
