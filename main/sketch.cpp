@@ -166,10 +166,18 @@ constexpr float MAX_VEL_FB_MPS     = 0.20f;    // Cap excess velocity-braking er
 constexpr float ACC_1G_LSB         = 16384.0f; // BMI160 ±2g scale (LSB/g) for upright accZ check
 constexpr float ACC_MPS2_TO_LSB    = ACC_1G_LSB / (float)GRAVITY;
 constexpr float ACC_LSB_TO_MPS2    = (float)GRAVITY / ACC_1G_LSB;
-constexpr float ATT_KF_R_BASE      = 0.35f;    // Nominal pitch-accel variance
-constexpr float ATT_KF_R_DYN       = 25.0f;    // Dynamic variance gain during linear accel / shove impacts
+constexpr float ATT_KF_R_BASE      = 0.08f;    // Nominal pitch-accel variance (~1.2 s recovery vs old 3.8 s)
+constexpr float ATT_KF_R_DYN       = 18.0f;    // Dynamic variance gain during linear accel / shove impacts
+constexpr float GYRO_Z_TO_Y_LEAK_INIT = -0.013f; // Initial BMI160 Z->Y gyro cross-coupling (adapts real-time in 3-state KF)
+constexpr float MAX_GYRO_LEAK      = 0.15f;    // Physical clamp on real-time learned gyro Z->Y leak (~+-8.5 deg)
+constexpr float ATT_KF_Q_LEAK      = 1.0e-6f;  // Slow online leak drift tracking while actively turning
+constexpr float ATT_KF_P_LEAK_INIT = 1.6e-3f;  // Initial 1-sigma +-2.3 deg uncertainty (learns exact leak in 1-2 turns)
+constexpr float ATT_KF_P_LEAK_MAX  = 2.5e-3f;  // Covariance cap (prevents windup)
+constexpr float ATT_KF_LEAK_TILT_MAX = 0.25f;  // Only adapt leak while upright (< ~14 deg) and balancing
+constexpr float ATT_KF_LEAK_YAW_MIN  = 0.15f;  // Add Q_leak only while turning (> ~8.6 deg/s)
 constexpr float A_AXLE_MAX_MPS2    = 12.0f;    // Clamp encoder-derived axle acceleration before gravity compensation
 constexpr float POS_INT_VEL_GATE_MPS = 0.035f; // Integrate CoM/slope trim only near rest (not during driving/shoves)
+constexpr float POS_INT_DRIVE_DECAY  = 0.996f; // Bleed stale heading-dependent slope trim during drive/turns (~0.6 s tau at 400 Hz)
 constexpr float STOP_SETTLE_VEL_MPS  = 0.025f;
 constexpr float STOP_SHOVE_DV_MPS    = 0.03f;
 constexpr int   STOP_SETTLE_MAX_TICKS = 120;   // Max 0.30 s braking settle window before anchoring pRef
@@ -182,7 +190,17 @@ constexpr float KD_YAW_HOLD        = 0.45f;    // Heading-lock D damping on yaw 
 constexpr float MAX_YAW_VOLTS      = 3.50f;
 constexpr float MAX_YAW_INT_RAD    = 1.50f;    // Active-turn yaw PI anti-windup clamp (rad)
 constexpr float MAX_YAW_HOLD_INT   = 0.80f;    // Heading-lock integral anti-windup clamp (rad*s -> up to 2.8 V trim)
-constexpr float YAW_BIAS_TRACK_ALPHA = 0.002f; // Slow standstill Z-gyro bias adaptation via encoder diff yaw rate
+constexpr float YAW_RAD_PER_TICK_DIFF = METERS_PER_TICK / (2.0f * (float)HALF_TRACK);
+constexpr float YAW_KF_Q_ANGLE     = 1.0e-5f;  // Yaw angle process noise (rad^2/s)
+constexpr float YAW_KF_Q_BIAS      = 1.0e-5f;  // Live Z-gyro bias drift tracking (rad^2/s^3)
+constexpr float YAW_KF_R_BASE      = 0.02f;    // Standstill encoder heading variance (rad^2, backlash-smooth)
+constexpr float YAW_KF_R_DYN       = 2.0f;     // Dynamic variance inflation during standstill rocking
+constexpr float YAW_ENC_VEL_MAX    = 0.12f;    // Max |vel| (m/s) for standstill encoder yaw fusion
+constexpr float YAW_ENC_ACC_MAX    = 2.5f;     // Max |aAxle| (m/s^2) for standstill encoder yaw fusion
+constexpr float YAW_ENC_UNLOCK_VEL = 0.22f;    // Unlock encoder anchor on hard shove (wheel-skid guard)
+constexpr float YAW_ENC_UNLOCK_ACC = 4.0f;     // Unlock encoder anchor on hard acceleration impact
+constexpr float YAW_ENC_LOCK_RATE  = 0.10f;    // Lock encoder anchor once turn brake settles (< ~5.7 deg/s)
+constexpr int   YAW_ENC_LOCK_FALLBACK_TICKS = 160; // 0.40 s failsafe lock if large gyro bias prevents settling
 
 constexpr int   PWM_FREQ_HZ        = 25000;
 constexpr int   PWM_RES_BITS       = 10;
@@ -230,25 +248,52 @@ struct Telemetry {
     float u      = 0.0f;
     float yaw    = 0.0f;
     float uYaw   = 0.0f;
+    float leak   = GYRO_Z_TO_Y_LEAK_INIT;
 };
 
-// ==================== INLINE 2x2 FPU KALMAN FILTERS ====================
+// ==================== INLINE FPU KALMAN FILTERS ====================
+// 3-state linear time-varying Attitude KF: x = [pitch, gyro_bias, gyro_z_to_y_leak]
+// Learns exact yaw->pitch gyro cross-coupling in real time directly from pitch accel innovations
+// during turns (zero dependence on accY zero-g offset; frozen whenever disarmed or tilted).
 struct AttitudeKalman {
-    float angle = 0.0f, bias = 0.0f;
-    float P00 = 1e-4f, P01 = 0.0f, P10 = 0.0f, P11 = 1e-6f;
-    float Q_angle = 2e-5f, Q_bias = 1e-7f, R_measure = ATT_KF_R_BASE;
+    float angle = 0.0f, bias = 0.0f, leak = GYRO_Z_TO_Y_LEAK_INIT;
+    float P00 = 1e-4f, P01 = 0.0f, P02 = 0.0f;
+    float P11 = 1e-6f, P12 = 0.0f, P22 = ATT_KF_P_LEAK_INIT;
+    float Q_angle = 5e-5f, Q_bias = 1e-7f, Q_leak = ATT_KF_Q_LEAK, R_measure = ATT_KF_R_BASE;
 
-    float update(float accelAngle, float gyroRate, float dt, float rMeas = ATT_KF_R_BASE) {
-        angle += dt * (gyroRate - bias);
-        float p00 = P00 + dt * (dt * P11 - P01 - P10 + Q_angle);
-        float p01 = P01 - dt * P11;
-        float p10 = P10 - dt * P11;
+    float update(float accelAngle, float gyroPitch, float yawRate, float dt,
+                 float rMeas = ATT_KF_R_BASE, bool adaptLeak = false) {
+        angle += dt * (gyroPitch - bias - leak * yawRate);
+
+        float f02 = 0.0f;
+        if (adaptLeak) {
+            f02 = -dt * yawRate;
+        } else {
+            P02 = 0.0f;
+            P12 = 0.0f;
+        }
+
+        // Covariance prediction: Pp = F * P * F^T + Q * dt, with F = [[1, -dt, f02], [0, 1, 0], [0, 0, 1]]
+        float fp00 = P00 - dt * P01 + f02 * P02;
+        float fp01 = P01 - dt * P11 + f02 * P12;
+        float fp02 = P02 - dt * P12 + f02 * P22;
+
+        float p00 = fp00 - dt * fp01 + f02 * fp02 + Q_angle * dt;
+        float p01 = fp01;
+        float p02 = fp02;
         float p11 = P11 + Q_bias * dt;
+        float p12 = P12;
+        float p22 = P22;
+        if (adaptLeak && fabsf(yawRate) > ATT_KF_LEAK_YAW_MIN) {
+            p22 = fminf(ATT_KF_P_LEAK_MAX, p22 + Q_leak * dt);
+        }
 
-        float S  = p00 + rMeas;
-        float K0 = p00 / S;
-        float K1 = p10 / S;
-        float y  = accelAngle - angle;
+        float S    = p00 + rMeas;
+        float invS = 1.0f / S;
+        float K0   = p00 * invS;
+        float K1   = p01 * invS;
+        float K2   = adaptLeak ? (p02 * invS) : 0.0f;
+        float y    = accelAngle - angle;
         // Wrap innovation to [-pi, +pi] so tumbles past +-180 deg never corrupt bias
         while (y >  (float)M_PI) y -= 2.0f * (float)M_PI;
         while (y < -(float)M_PI) y += 2.0f * (float)M_PI;
@@ -257,11 +302,63 @@ struct AttitudeKalman {
         while (angle >  (float)M_PI) angle -= 2.0f * (float)M_PI;
         while (angle < -(float)M_PI) angle += 2.0f * (float)M_PI;
         bias  += K1 * y;
+        if (adaptLeak) {
+            leak = clampf(leak + K2 * y, -MAX_GYRO_LEAK, MAX_GYRO_LEAK);
+        }
 
-        P00 = (1.0f - K0) * p00;
-        P01 = (1.0f - K0) * p01;
-        P10 = p10 - K1 * p00;
-        P11 = p11 - K1 * p01;
+        // Exact Joseph-form symmetric covariance update for H = [1, 0, 0]
+        float omk0 = 1.0f - K0;
+        P00 = fmaxf(1e-12f, omk0 * omk0 * p00 + K0 * K0 * rMeas);
+        P01 = omk0 * p01;
+        P02 = omk0 * p02;
+        P11 = fmaxf(1e-12f, p11 - K1 * p01);
+        P12 = p12 - K1 * p02;
+        P22 = clampf(p22 - K2 * p02, 1e-8f, ATT_KF_P_LEAK_MAX);
+        return angle;
+    }
+};
+
+// 2-state Yaw KF: x = [yawAngle, yawGyroBias]
+// Predicts at 800 Hz from Z-gyro; anchors to cumulative differential encoder heading
+// at 400 Hz during standstill holding mode (zero drift + live Z-gyro bias learning).
+struct YawKalman {
+    float angle = 0.0f, bias = 0.0f;
+    float P00 = 1e-4f, P01 = 0.0f, P11 = 2e-4f;
+    float Q_angle = YAW_KF_Q_ANGLE, Q_bias = YAW_KF_Q_BIAS;
+
+    void reset(float initAngle, float initBias, bool keepP11 = false) {
+        angle = initAngle;
+        bias  = initBias;
+        P00   = 1e-4f;
+        P01   = 0.0f;
+        P11   = keepP11 ? fmaxf(P11, 1e-4f) : 2e-4f;
+    }
+
+    float predict(float gyroYaw, float dt) {
+        angle = wrapPi(angle + dt * (gyroYaw - bias));
+        return angle;
+    }
+
+    float update(float encYaw, float dt, float rMeas = YAW_KF_R_BASE) {
+        float fp00 = P00 - dt * P01;
+        float fp01 = P01 - dt * P11;
+        float p00  = fp00 - dt * fp01 + Q_angle * dt;
+        float p01  = fp01;
+        float p11  = P11 + Q_bias * dt;
+
+        float invS = 1.0f / (p00 + rMeas);
+        float K0   = p00 * invS;
+        float K1   = p01 * invS;
+        float y    = wrapPi(encYaw - angle);
+
+        angle = wrapPi(angle + K0 * y);
+        bias  = clampf(bias + K1 * y, -0.5f, 0.5f);
+
+        // Exact Joseph-form symmetric covariance update for H = [1, 0]
+        float omk0 = 1.0f - K0;
+        P00 = fmaxf(1e-12f, omk0 * omk0 * p00 + K0 * K0 * rMeas);
+        P01 = omk0 * p01;
+        P11 = clampf(p11 - K1 * p01, 1e-12f, 1e-3f);
         return angle;
     }
 };
@@ -309,6 +406,7 @@ alignas(16) float wAccX[2] = {0}, wAccZ[2] = {0};
 alignas(16) float wGyrP[2] = {0}, wGyrY[2] = {0};
 
 AttitudeKalman attKF;
+YawKalman      yawKF;
 VelocityKalman velKF;
 float yawGyroBias = 0.0f;
 
@@ -593,6 +691,7 @@ static void calibrateIMU() {
             attKF.bias  = (float)(sumGyrP / count);
             attKF.angle = (float)(sumAccAngle / count);
             yawGyroBias = (float)(sumGyrY / count);
+            yawKF.reset(0.0f, yawGyroBias);
             if ((maxP - minP) <= MAX_STILL_P2P && (maxY - minY) <= MAX_STILL_P2P) {
                 logPrintf("IMU cal OK (pitch=%.2fdeg, bP=%.4f, bY=%.4f rad/s)\n",
                           attKF.angle * 57.2958f, attKF.bias, yawGyroBias);
@@ -710,12 +809,12 @@ void IRAM_ATTR imuDrdyISR() {
 }
 
 void controlTask(void*) {
-    int64_t totalTicksL = 0, totalTicksR = 0;
+    int64_t totalTicksL = 0, totalTicksR = 0, yawEncRefTicksDiff = 0;
     float vRef = 0.0f, pRef = 0.0f, posInt = 0.0f, yawInt = 0.0f, prevCmdYaw = 0.0f;
-    float yawHoldInt = 0.0f, yawAngle = 0.0f, yawRef = 0.0f, yawRateEnc = 0.0f;
+    float yawHoldInt = 0.0f, yawAngle = 0.0f, yawRef = 0.0f, yawRateEnc = 0.0f, yawEncLockAngle = 0.0f;
     float prevVel = 0.0f, aAxle = 0.0f, settlePeakV = 0.0f;
-    bool wasDriving = false;
-    int settleTicks = 0;
+    bool wasDriving = false, yawEncLocked = false;
+    int settleTicks = 0, yawUnlockTicks = 0;
     uint8_t decim = 0;
     int lowZTicks = 0;
     int imuFailCount = 0;
@@ -726,12 +825,13 @@ void controlTask(void*) {
     auto disarm = [&](float initPos) {
         stopMotors();
         isBalancing = false;
-        totalTicksL = totalTicksR = 0;
+        totalTicksL = totalTicksR = yawEncRefTicksDiff = 0;
         vRef = pRef = posInt = yawInt = prevCmdYaw = 0.0f;
-        yawHoldInt = yawAngle = yawRef = yawRateEnc = 0.0f;
+        yawHoldInt = yawAngle = yawRef = yawRateEnc = yawEncLockAngle = 0.0f;
+        yawKF.reset(0.0f, yawKF.bias, true);
         prevVel = aAxle = settlePeakV = 0.0f;
-        wasDriving = false;
-        settleTicks = 0;
+        wasDriving = yawEncLocked = false;
+        settleTicks = yawUnlockTicks = 0;
         velKF.reset(initPos);
     };
 
@@ -754,10 +854,10 @@ void controlTask(void*) {
         }
         imuFailCount = 0;
 
-        // 2. 800 Hz Attitude Kalman + slip-free Z-gyro heading integration
-        float yawRate = imu.gyrY - yawGyroBias;
+        // 2. 800 Hz 3-state Attitude Kalman (real-time gyro Z->Y leak learning) + 2-state Yaw KF predict
+        float yawRate = imu.gyrY - yawKF.bias;
         if (isBalancing) {
-            yawAngle = wrapPi(yawAngle + yawRate * DT_IMU);
+            yawAngle = yawKF.predict(imu.gyrY, DT_IMU);
         }
 
         // Subtract encoder-derived axle acceleration from proper gravity and inflate R during accel/impacts
@@ -772,9 +872,10 @@ void controlTask(void*) {
             float accMagErr = fabsf(hypotf(imu.accX, imu.accZ) * ACC_LSB_TO_MPS2 - (float)GRAVITY);
             rMeas = ATT_KF_R_BASE + ATT_KF_R_DYN * (aUse * aUse + accMagErr * accMagErr);
         }
-        float accAngle = atan2f(-axGrav, azGrav) - THETA_OFFSET_RAD;
-        float theta    = attKF.update(accAngle, imu.gyrP, DT_IMU, rMeas);
-        float thetaDot = imu.gyrP - attKF.bias;
+        float accAngle  = atan2f(-axGrav, azGrav) - THETA_OFFSET_RAD;
+        bool  adaptLeak = isBalancing && (fabsf(attKF.angle) < ATT_KF_LEAK_TILT_MAX) && (imu.accZ > 0.80f * ACC_1G_LSB);
+        float theta     = attKF.update(accAngle, imu.gyrP, yawRate, DT_IMU, rMeas, adaptLeak);
+        float thetaDot  = imu.gyrP - attKF.bias - attKF.leak * yawRate;
 
         // 3. Decimate 2:1 -> 400 Hz PCNT + Velocity Kalman + LQI
         decim ^= 1;
@@ -820,9 +921,14 @@ void controlTask(void*) {
                 posInt = 0.0f;
                 yawInt = 0.0f;
                 yawHoldInt  = 0.0f;
+                yawKF.reset(0.0f, yawKF.bias, true);
                 yawAngle    = 0.0f;
                 yawRef      = 0.0f;
                 yawRateEnc  = 0.0f;
+                yawEncLocked       = false;
+                yawEncRefTicksDiff = 0;
+                yawEncLockAngle    = 0.0f;
+                yawUnlockTicks     = 0;
                 wasDriving  = false;
                 settleTicks = 0;
                 settlePeakV = 0.0f;
@@ -868,16 +974,43 @@ void controlTask(void*) {
                 float uEmf = (float)(KT_MOTOR / R_WHEEL) * (vRef + (velErrRaw - velErrFb));
                 uBal = uEmf - kx;
 
-                // Integrate CoM/slope trim only while holding spot near rest (never during driving or shoves)
+                // Integrate CoM/slope trim at rest; bleed stale heading-dependent slope trim while driving or turning
                 float vb = safeBatteryVoltage();
-                bool balSaturated = (fabsf(uBal) >= vb);
-                if (holdingSpot && fabsf(vel) < POS_INT_VEL_GATE_MPS && (!balSaturated || (uBal * posErr < 0.0f))) {
+                bool balSaturated   = (fabsf(uBal) >= vb);
+                bool turningInPlace = (fabsf(cmd.yaw) >= 1e-4f);
+                if (holdingSpot && !turningInPlace && fabsf(vel) < POS_INT_VEL_GATE_MPS &&
+                    (!balSaturated || (uBal * posErr < 0.0f))) {
                     posInt = clampf(posInt + posWeight * posErr * dtCtrl, -MAX_POS_INT_MS, MAX_POS_INT_MS);
+                } else if (fabsf(vRef) > 0.01f || turningInPlace) {
+                    posInt *= POS_INT_DRIVE_DECAY;
                 }
 
-                // Slowly track thermal Z-gyro bias drift when stationary with no turn command
-                if (holdingSpot && fabsf(cmd.yaw) < 1e-4f && fabsf(vel) < 0.02f && fabsf(yawRateEnc) < 0.05f) {
-                    yawGyroBias += YAW_BIAS_TRACK_ALPHA * ((imu.gyrY - yawRateEnc) - yawGyroBias);
+                // 400 Hz YawKalman standstill encoder-heading anchor (zero heading drift + live Z-gyro bias learning)
+                bool hardDisturbance = (fabsf(vel) > YAW_ENC_UNLOCK_VEL || fabsf(theta) > ATT_KF_LEAK_TILT_MAX ||
+                                        fabsf(aAxle) > YAW_ENC_UNLOCK_ACC || imu.accZ <= 0.80f * ACC_1G_LSB);
+                if (!holdingSpot || turningInPlace || hardDisturbance) {
+                    yawEncLocked   = false;
+                    yawUnlockTicks = 0;
+                } else {
+                    bool calmForEnc = (fabsf(vel) < YAW_ENC_VEL_MAX && fabsf(aAxle) < YAW_ENC_ACC_MAX);
+                    if (!yawEncLocked) {
+                        if (calmForEnc) {
+                            ++yawUnlockTicks;
+                            if (fabsf(yawRateEnc) < YAW_ENC_LOCK_RATE || yawUnlockTicks >= YAW_ENC_LOCK_FALLBACK_TICKS) {
+                                yawEncRefTicksDiff = totalTicksR - totalTicksL;
+                                yawEncLockAngle    = yawKF.angle;
+                                yawEncLocked       = true;
+                                yawUnlockTicks     = 0;
+                            }
+                        }
+                    } else if (calmForEnc) {
+                        int64_t dTicksYaw  = (totalTicksR - totalTicksL) - yawEncRefTicksDiff;
+                        float   encYawMeas = wrapPi(yawEncLockAngle + (float)dTicksYaw * YAW_RAD_PER_TICK_DIFF);
+                        float   rYaw       = YAW_KF_R_BASE + YAW_KF_R_DYN * (vel * vel + 0.05f * aAxle * aAxle);
+                        yawAngle    = yawKF.update(encYawMeas, dtCtrl, rYaw);
+                        yawGyroBias = yawKF.bias;
+                        yawRate     = imu.gyrY - yawKF.bias;
+                    }
                 }
 
                 float yawLimit = fminf(MAX_YAW_VOLTS, fmaxf(0.0f, vb - fabsf(uBal)));
@@ -918,7 +1051,7 @@ void controlTask(void*) {
         }
 
         portENTER_CRITICAL(&sharedMux);
-        sharedTel = { theta, pos, vel, posInt, uBal, yawAngle, uYaw };
+        sharedTel = { theta, pos, vel, posInt, uBal, yawAngle, uYaw, attKF.leak };
         portEXIT_CRITICAL(&sharedMux);
     }
 }
@@ -965,9 +1098,9 @@ static void pollBatteryAndTelemetry() {
     float yawDeg   = tel.yaw   * 57.2958f;
     wifiGamepadPushTelemetry(thetaDeg, tel.pos, tel.vel, yawDeg, tel.u, vBatt, isBalancing, lowBattFault);
 
-    logPrintf("th:%.2fdeg p:%.3fm v:%.3fm/s z:%.2f u:%.2fV y:%.1fdeg uy:%.2fV Vb:%.2fV%s\n",
+    logPrintf("th:%.2fdeg p:%.3fm v:%.3fm/s z:%.2f u:%.2fV y:%.1fdeg uy:%.2fV lk:%.3f Vb:%.2fV%s\n",
               thetaDeg, tel.pos, tel.vel, tel.posInt, tel.u,
-              yawDeg, tel.uYaw, vBatt,
+              yawDeg, tel.uYaw, tel.leak, vBatt,
               lowBattFault ? " [LOW BATT]" : "");
 }
 
