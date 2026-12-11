@@ -76,7 +76,7 @@ Target proyek berdasarkan spesifikasi tugas akhir:
 
 ### 4a. Blok diagram sistem
 
-![Blok diagram sistem kendali](docs/control_block_diagram.png)
+![Blok diagram sistem kendali](assets/control_block_diagram.png)
 
 Firmware membagi tugas ke kedua inti ESP32-S3 agar lalu lintas jaringan tidak menghambat pembaruan motor:
 
@@ -86,7 +86,7 @@ Firmware membagi tugas ke kedua inti ESP32-S3 agar lalu lintas jaringan tidak me
 
 ### 4b. Skematik rangkaian dan tabel pinout
 
-![Skematik rangkaian perangkat keras](docs/wiring_schematic.png)
+![Skematik rangkaian perangkat keras](assets/wiring_schematic.png)
 
 #### Skema power management (pemisahan daya motor dan daya logika)
 
