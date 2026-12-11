@@ -1,268 +1,248 @@
-# ESP-IDF + Arduino + Bluepad32 template app
+# Self Balancing Robot 
 
-[![discord](https://img.shields.io/discord/775177861665521725.svg)](https://discord.gg/r5aMn6Cw5q)
+## 1. Identitas Kelompok
 
-![logo](https://gitlab.com/ricardoquesada/bluepad32-arduino/-/raw/main/img/bluepad32-arduino-logo.png)
+* **Nomor Kelompok:** `18`
+* **Daftar Anggota Kelompok:**
+* `Muhammad Sayyid Tsabit` — NRP `5024241013`
+* `Faruq Awliya Labiib` — NRP `5024241020`
+* `Dharon Yusuf Fuadi` — NRP `5024241043`
 
-This is a template application to be used
-with [Espressif IoT Development Framework](https://github.com/espressif/esp-idf).
 
-Please check [ESP-IDF docs](https://docs.espressif.com/projects/esp-idf/en/latest/get-started/index.html) for getting
-started instructions.
+## 2. Latar Belakang & Tujuan
 
-Requires ESP-IDF **v6.1**.
+### Latar Belakang
 
-Includes the following ESP-IDF components, with a pre-configured `sdkconfig` file:
+Robot beroda dua (*two-wheeled self-balancing robot*) merupakan implementasi nyata dari sistem *inverted pendulum* (bandul terbalik) yang secara alami bersifat tidak stabil (*inherently unstable*) dan non-linear. Pada sistem ini, pusat massa (*Center of Mass* / CoM) berada di atas titik tumpu poros roda (`L_COM = 0.064 m` dengan massa bodi `0.55 kg`), sehingga sedikit gangguan sudut kemiringan (*pitch*) akan menimbulkan torsi gravitasi yang menjatuhkan robot jika tidak segera dikompensasi oleh torsi motor roda. Untuk mempertahankan keseimbangan sekaligus bermanuver secara presisi, diperlukan pembacaan sensor inersia (*IMU*) dan *encoder* berlatensi rendah, tapis penyaring noise mekanis, serta algoritma kendali *real-time* yang stabil.
 
-* [Arduino Core for ESP32](https://github.com/espressif/arduino-esp32) component
-* [Bluepad32](https://github.com/ricardoquesada/bluepad32/) component
-* [BTStack](https://github.com/bluekitchen/btstack) component
+### Tujuan & Target Performa
 
-## How to compile it
+* Mengimplementasikan sistem akuisisi sensor **BMI160** (800 Hz) dan *quadrature encoder* (400 Hz) dengan penyaringan **Butterworth Biquad LPF** serta **Kalman Filter** pada mikrokontroler dual-core **ESP32-S3-N16R8**.
 
-Clone the template project:
 
-   ```sh
-   git clone --recursive https://github.com/ricardoquesada/esp-idf-arduino-bluepad32-template.git my_project
-   ```
+* Menerapkan algoritma kendali *state-feedback* **LQI (Linear Quadratic Integrator)** 5-state dan kendali arah **Yaw PI** untuk menjaga keseimbangan vertikal ($\theta_{\text{ref}} = 0^\circ$) serta mengendalikan gerak maju/mundur dan belok melalui antarmuka **Wi-Fi SoftAP WebSocket**.
 
-After cloning the *template* you have the following options:
 
-* A) Using PlatformIO
-* B) Visual Studio Code + ESP-IDF plugin
-* C) CLion (personal favorite)
-* D) ESP-IDF from command line
+* **Target Performa Lintasan:** Robot mampu mempertahankan keseimbangan pada sudut *pitch* aman di bawah ambang *cutoff* ($\vert{}\theta\vert{} < 0.65\text{ rad}$ atau $\approx 37^\circ$), menahan posisi diam (*position hold*) dalam batas error posisi `±0.15 m`, serta berjalan maju stabil hingga batas kecepatan `MAX_SPEED_MPS = 0.25 m/s` (akselerasi maksimum `0.50 m/s²`) menempuh lintasan challenge bunker tanpa terjatuh.
 
-*Note: Arduino IDE is not supported in this "template app" project*
 
-### A) Using PlatformIO + ESP-IDF
 
-![open_project][pio_open_project]
+## 3. Spesifikasi Hardware & Bill of Materials (BOM)
 
-1. Open Visual Studio Code, select the PlatformIO plugin
-2. Click on "Pick a folder", and select the recently cloned "my_project" folder
+Daftar komponen aktual perangkat keras yang digunakan dalam sistem ditunjukkan pada tabel berikut:
 
-That's it. The PlatformIO will download the ESP-IDF toolchain and its dependencies.
+| No | Barang | Jumlah | Harga | Total |
+| --- | --- | --- | --- | --- |
+| 1 | JGA25-370 + Encoder | 2 | Rp120,000 | Rp240,000 |
+| 2 | ESP32 S3 | 1 | Rp120,000 | Rp120,000 |
+| 3 | BMI160 | 1 | Rp210,000 | Rp210,000 |
+| 4 | TB6612 | 1 | Rp35,000 | Rp35,000 |
+| 5 | Baterai 18650 | 3 | Rp60,000 | Rp180,000 |
+| 6 | BMS 3s 20A | 1 | Rp9,900 | Rp9,900 |
+| 7 | Charger IP2326 | 1 | Rp19,000 | Rp19,000 |
+| 8 | PCB matrix 7*9 | 1 | Rp10,000 | Rp10,000 |
+| 9 | Timah | 1 | Rp30,000 | Rp30,000 |
+| 10 | Kabel Jumper Female to Male | 1 | Rp13,000 | Rp13,000 |
+| 11 | Kabel AWG | 1 | Rp15,000 | Rp15,000 |
+| 12 | Holder Batere | 1 | Rp9,000 | Rp9,000 |
+| 13 | INA226 | 1 | Rp21,000 | Rp21,000 |
+| 14 | Roda RC 65mm | 2 | Rp27,000 | Rp54,000 |
+| 15 | Shaft Extender | 2 | Rp16,000 | Rp32,000 |
+| 16 | 3D Print Chassis | 120 | Rp440 | Rp52,800 |
+| 17 | Switch | 1 | Rp1,000 | Rp1,000 |
+| **Total** |  |  |  | **Rp1,051,700** |
 
-It might take a few minutes to download all dependencies. Be patient.
+---
 
-*Note: You might need to remove previously installed PlatformIO packages. Just do `rm -rf ~/.platformio`
-and reinstall the PlatformIO plugin.*
+## 4. Arsitektur Sistem & Wiring Diagram
 
-![build_project][pio_build_project]
+### 4a. Blok Diagram Sistem
 
-After all dependencies were installed:
+Arsitektur perangkat lunak dan perangkat keras memisahkan tugas komunikasi nirkabel pada **Core 0** dan loop kendali deterministik *real-time* pada **Core 1** dengan sinkronisasi data antar-core menggunakan *critical section* (`portMUX_TYPE sharedMux`):
+![Diagram](img/Diagram-Sistem.png)
 
-1. Click on one of the pre-created boards, like *esp32-s3-devkit-1*. Or edit `platformio.ini` file, and add your own.
-2. Click on *build*
+### 4b. Skematik Rangkaian, Pemisahan Manajemen Daya & Tabel Pinout
 
-![monitor_project][pio_monitor_project]
+![Schematic](img/Schematic_4B_FP_Embed_Praktikum.png)
 
-Finally, click on "Upload and Monitor":
 
-* It will upload your sketch
-* And will enter into "monitor" mode: You can see and use the console. Try typing `help` on the console.
+#### Skema Power Management (Pemisahan Daya Logika dan Daya Motor)
 
-Further reading: [PlatformIO Espressif IoT Development Framework][pio_espidf]
+1. **Rel Daya Motor (`VM` — High-Current 11,1 V Nominal):** Catu daya dari paket baterai **3S 18650** (tegangan nominal `11,1 V`, penuh `12,6 V`, batas *cutoff* aman `9,9 V`) dialirkan melalui *shunt resistor* sensor **INA226** langsung menuju pin **VM** pada driver **TB6612FNG** untuk menggerakkan kedua motor DC JGA25-370 12 V.
 
-[pio_open_project]: https://lh3.googleusercontent.com/pw/ABLVV85JEEjjsQqcCcfZUclYF1ItYSHPmpzP0SC4VH9Ypqp05r2ixlv9C2xv4p-r6fW_CyCNa8ylmeSjyUg_K2Sp-XUXQRTYO_6HvhQXcXxTZXgQvvNBqA8JaerwCB1UODkXgYa_6ONT19KTO52OMs0eOOeeMg=-no-gm?authuser=0
 
-[pio_build_project]: https://lh3.googleusercontent.com/pw/ABLVV86DiV9H-wDEv1X8ra_fJAw0OG2sBoM5d0gJElPfptzVpb6n8gzOEHDfKXLMKrivzNSt03XpMWSw-hSVJUi0aavQiwgL0t1rmQeKqfYpXkGCKKwcerrNx8BBkFR3VoKQEPMF-e-xVvKVque2pi1sTa8tWA=-no-gm?authuser=0
+2. **Rel Daya Logika (`VCC` — Regulated 3,3 V):** Tegangan baterai 3S diturunkan menggunakan regulator *step-down* (`[isi tipe regulator 3,3 V yang dipakai]`) menjadi rel **3,3 V** terpisah untuk menyuplai **ESP32-S3-N16R8**, sensor **BMI160** (wajib **3,3 V**, **tidak boleh 5 V** karena *level-shifter* onboard menarik jalur ke VIN), **INA226**, pin logika **TB6612FNG**, dan catu **Hall Encoder** kiri/kanan.
 
-[pio_monitor_project]: https://lh3.googleusercontent.com/pw/ABLVV845uPqRtJkUrv4JlODuTr7Shnw0HR7BdojRbxv3xWyiUO-V_Kv42YAKAV-XyoNRPY5vsyj0yRDsRxH0mxz8Q1NYzvhCKw5Ni9MH6UYR8IiaT8XS9hysR81APn8X2tnVgnmJ6ZkSPCgUURnE2MVYIWYrNQ=-no-gm?authuser=0
 
-[pio_espidf]: https://docs.platformio.org/en/latest/frameworks/espidf.html
+3. **Referensi Ground Bersama (*Common Ground*):** Jalur `GND` baterai/daya motor dihubungkan ke `GND` rel logika 3,3 V pada satu titik referensi agar sinyal PWM, I2C, dan pulsa *encoder* memiliki referensi tegangan yang stabil tanpa *ground loop*.
 
-### B) Visual Studio Code + ESP-IDF plugin
+#### Tabel Pinout Lengkap (ESP32-S3-N16R8)
 
-![vscode_ide](https://lh3.googleusercontent.com/pw/AM-JKLUxjqUhU2tM-bKw3togS3gTkBdtmi40kqW2c2KieAybnD770I3pdaLnFU7a-sM7dUUGmcWpigvElc1fGo1J-5bJlVdbg8HOJZKbUXo6A_IqIvUGEK6GtwxqNy5EFJmijrBnB_aQhd_fi3GQnXZ1V7WYvw=-no)
+| Modul / Subsistem | Nama Pin / Sinyal | GPIO ESP32-S3 | Keterangan Teknis |
+| --- | --- | --- | --- |
+| **BMI160 IMU** (Bus I2C1 @400 kHz) | `SDA` | **GPIO 11** | Data I2C (pin "D" DFRobot), alamat default `0x69` |
+|  | `SCL` | **GPIO 12** | Clock I2C (pin "C" DFRobot) |
+|  | `INT1` (DRDY) | **GPIO 9** | Interupsi *Data Ready* 800 Hz (*rising-edge*, *active-high*) |
+|  | `VCC` / `GND` | **3.3V / GND** | Wajib 3,3 V (bukan 5 V) |
+| **INA226 Monitor** (Bus I2C0 @400 kHz) | `SDA` | **GPIO 41** | Data I2C pemantau tegangan & arus baterai |
+|  | `SCL` | **GPIO 42** | Clock I2C |
+|  | `ADDR` / `VCC` | **GND / 3.3V** | Alamat I2C `0x40` (`A0`/`A1` terhubung ke GND) |
+| **TB6612FNG Driver** (PWM 25 kHz, 10-bit) | `PWMA` | **GPIO 4** | Sinyal kecepatan PWM Motor Kiri (Channel A) |
+|  | `AIN1` / `AIN2` | **GPIO 5 / GPIO 6** | Kontrol arah putaran Motor Kiri |
+|  | `PWMB` | **GPIO 7** | Sinyal kecepatan PWM Motor Kanan (Channel B) |
+|  | `BIN1` / `BIN2` | **GPIO 15 / GPIO 16** | Kontrol arah putaran Motor Kanan |
+|  | `STBY` | **GPIO 17** | *Standby enable* (*active HIGH* saat `isBalancing = true`) |
+|  | `VM` | **11.1V (3S Pack)** | Catu daya motor dari baterai 3S via shunt INA226 |
+| **Quadrature Encoder** (PCNT 4× Decode) | `ENC_L_A` / `ENC_L_B` | **GPIO 18 / GPIO 21** | Kanal A & B encoder roda kiri (*internal pull-up* aktif) |
+|  | `ENC_R_A` / `ENC_R_B` | **GPIO 38 / GPIO 39** | Kanal A & B encoder roda kanan (*internal pull-up* aktif) |
+|  | `VCC` / `GND` | **3.3V / GND** | Catu daya sensor Hall encoder |
+| **Komunikasi Serial** (115200 baud) | `UART0` & `USB-JTAG` | **USB-C / HWCDC** | Log startup dan telemetri serial 20 Hz |
+| 
 
-Open [Visual Studio Code][vscode] and install the [ESP-IDF plugin][esp-idf-plugin].
+ <!-- |  |  |  | -->
 
-Features:
+---
 
-* All the regular Visual Studio Code regular features
-* ...plus configure, build, flash and monitor your project
-* ...and much more
+## 5. Implementasi Metode (Inti Teknis)
 
-[vscode]: https://code.visualstudio.com/
+### 5a. Data Akuisisi & Filtering
 
-[esp-idf-plugin]: https://github.com/espressif/vscode-esp-idf-extension
+1. **Akuisisi IMU Berbasis Interupsi (800 Hz):** Sensor **BMI160** dikonfigurasi pada *Output Data Rate* (ODR) **800 Hz** (accelerometer $\pm 2\text{ g}$ mode `OSR4_AVG1` dan gyroscope $\pm 500\text{ dps}$ mode `OSR2_MODE`). Setiap sampel baru memicu sinyal `INT1` pada **GPIO 9** yang membangunkan task kendali di Core 1 untuk melakukan pembacaan *burst* I2C1, validasi anti-*stuck SDA* (menolak pembacaan bernilai nol semua), dan koreksi orientasi pemasangan sensor (`IMU_XY_SIGN = -1` karena modul terpasang terbalik $180^\circ$ pada sumbu Z).
 
-### C) CLion
 
-![clion_ide](https://lh3.googleusercontent.com/pw/AP1GczO-t-uncCZJF8ygBXWmO8Dvrx3C4f7tHhisfF39GKXUaryiRA5rYJWx3SQR8fR1orYGmHdOSVnZLVdoYtoc6IYnurdbtXo6_4ZIVgwnzyWJrNkyQFHu6kma6c__YePCddO9BjMFWHyVrBBk7rmNki5EDQ=-no-gm?authuser=0)
+2. **Tapis Lolos Rendah (*Butterworth Biquad LPF*):** Sinyal mentah disaring menggunakan filter IIR *2nd-order Butterworth biquad* ($Q = 0.7071$) berbasis akselerasi perangkat keras **ESP-DSP** dengan frekuensi *cutoff* **45 Hz** untuk accelerometer dan **80 Hz** untuk gyroscope guna meredam getaran frekuensi tinggi dari motor dan roda gigi.
 
-[CLion][clion] is a great IDE, and my personal favorite. It works very well with ESP-IDF based projects.
 
-To integrate your project with CLion, follow the steps in the [CLion official documentation][clion_esp_idf].
+3. **Attitude Kalman Filter (Estimasi Sudut Pitch $\theta$):** Menggabungkan integrasi laju sudut gyroscope ($\dot{\theta} = \text{gyrP} - \text{bias}$) dengan sudut statis accelerometer ($\theta_{\text{acc}} = \text{atan2}(-a_x, a_z)$) menggunakan parameter `Q_angle = 2e-5`, `Q_bias = 1e-7`, dan `R_base = 0.35`. Untuk mencegah distorsi akibat gaya inersia saat robot berakselerasi atau terdorong, kovarians pengukuran $R$ diperbesar secara dinamis ketika terdeteksi akselerasi linear tinggi. Sementara itu, sudut hadap (*yaw*) diintegrasikan dari gyroscope sumbu-Z dengan adaptasi bias termal lambat (`YAW_BIAS_TRACK_ALPHA = 0.002`).
 
-[clion]: https://www.jetbrains.com/clion/
 
-[clion_esp_idf]: https://www.jetbrains.com/help/clion/esp-idf.html
+4. **Velocity Kalman Filter (400 Hz):** Pulsa *quadrature encoder* (`2059.2 ticks/rev` dengan dekode *4× PCNT*) dibaca pada **400 Hz** dan diproses melalui Kalman Filter 2-state `[pos, vel]` (`Q_pos = 1e-6`, `Q_vel = 5e-2`, `R_pos = 1e-5`) untuk menghilangkan efek coupling gerak *pitch* bodi terhadap pembacaan roda ($\text{pos} = \text{encPos} + R_{\text{wheel}}\cdot\theta$).
 
-### D) ESP-IDF from command line
 
-#### For Windows
 
-1. Install [ESP-IDF v6.1.1][esp-idf-windows-installer]. For further info,
-   read: [ESP-IDF Getting Started for Windows][esp-idf-windows-setup]
+### 5b. Sistem Kontrol (LQI State-Feedback & Dual-Mode Yaw PI)
 
-    * Either the Online or Offline version should work
-    * When asked which components to install, don't change anything. Default options are Ok.
-    * When asked whether ESP can modify the system, answer "Yes"
+1. **Algoritma Kendali LQI 5-State:** Sistem menerapkan kendali *state-feedback* optimal **LQI (Linear Quadratic Integrator)** pada frekuensi **400 Hz** ($T_s = 0.0025\text{ s}$) dengan vektor keadaan:
 
-2. Launch the "ESP-IDF v6.1 CMD" (type that in the Windows search box)
+$$x = \begin{bmatrix} \text{pos} & \text{vel} & \theta & \dot{\theta} & \text{int\_pos} \end{bmatrix}^T$$
 
-3. Compile it
 
-    ```sh
-    # Compile it
-    cd my_project
-    idf.py build
 
-    # Flash + open debug terminal
-    idf.py flash monitor
-    ```
+Matriks penguatan $K$ dihitung secara otomatis saat *booting* dengan menyelesaikan *Discrete Algebraic Riccati Equation* (DARE) menggunakan **ESP-DSP** (maksimal 6000 iterasi, konvergensi `1e-5`) dari model ruang keadaan (*state-space*) fisik robot (`M_BODY = 0.55 kg`, `L_COM = 0.064 m`, `R_WHEEL = 0.0325 m`, `KT_MOTOR = 0.88 V/(rad/s)`, `R_MOTOR = 16.0 Ω`).
 
-[esp-idf-windows-setup]: https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/windows-setup.html
 
-[esp-idf-windows-installer]: https://dl.espressif.com/dl/esp-idf/?idf=6.1
+2. **Hukum Kendali & Fitur Stabilisasi:**
+* Tegangan kendali keseimbangan dihitung melalui $u_{\text{bal}} = u_{\text{emf}} - K \cdot x$, dengan kompensasi *back-EMF* parsial (`EMF_COMP_FRAC = 0.65`) yang digabungkan ke gain `K[1]` dan `K[3]` untuk meredam resonansi frekuensi tinggi hingga $\sim 3.3\times$.
 
-#### For Linux / macOS
 
-1. Requirements and permissions
+* **Tilt-Priority Blending:** Pada kemiringan $\vert{}\theta\vert{} < 0.14\text{ rad}$ ($\approx 8^\circ$), robot menahan posisi secara penuh; pada rentang $0.14\text{–}0.38\text{ rad}$, bobot penahanan posisi dikurangi secara linear; dan di atas $0.38\text{ rad}$ ($\approx 22^\circ$), 100% daya kendali difokuskan untuk memulihkan sudut *pitch* dan kecepatan.
 
-   Install ESP-IDF dependencies (taken from [here][toolchain-deps]):
 
-    ```sh
-    # For Ubuntu / Debian
-    sudo apt-get install git wget flex bison gperf python3 python3-pip python3-setuptools cmake ninja-build ccache libffi-dev libssl-dev dfu-util libusb-1.0-0
-    ```
+* **Dual-Mode Yaw PI:** Menggunakan kontroler PI laju putar dengan *feedforward* saat berbelok aktif ($\vert{}\text{cmd.yaw}\vert{} \ge 10^{-4}$), serta beralih ke kontroler PID pengunci arah (*Heading Hold*) saat $\text{cmd.yaw} = 0$, dengan alokasi tegangan maksimum `MAX_YAW_VOLTS = 3.50 V` yang dibatasi sisa ruang tegangan baterai setelah kebutuhan keseimbangan terpenuhi.
 
-   And in case you don't have permissions to open `/dev/ttyUSB0`, do:
-   (taken from [here][ttyusb0])
 
-    ```sh
-    # You MUST logout/login (or in some cases reboot Linux) after running this command
-    sudo usermod -a -G dialout $USER
-    ```
 
-2. Install and setup ESP-IDF
 
-    ```sh
-    # Needs to be done just once
-    # Clone the ESP-IDF git repo
-    mkdir ~/esp && cd ~/esp
-    git clone -b release/v6.1 --recursive https://github.com/espressif/esp-idf.git
+3. **Proses Tuning, Parameter Akhir & Setpoint:**
+* Proses tuning dilakukan dengan memvariasikan bobot matriks penalti keadaan $Q$ dan bobot usaha tegangan $R$ menjadi dua mode operasi (*Standstill* untuk diam stabil minim *jitter* dan *Driving* untuk manuver responsif), disertai pembatasan error posisi `±0.15 m` dan error umpan balik kecepatan `±0.20 m/s`.
 
-    # Then install the toolchain
-    cd ~/esp/esp-idf
-    ./install.sh
-    ```
 
-3. Compile the template
+* **Setpoint Sudut Keseimbangan:** $\theta_{\text{ref}} = 0.00\text{ rad}$ ($0.00^\circ$), dengan syarat aktivasi awal (*re-arm*) $\vert{}\theta\vert{} < 0.15\text{ rad}$ ($\approx 8.6^\circ$) dan pemutusan darurat (*disarm*) pada $\vert{}\theta\vert{} > 0.65\text{ rad}$ ($\approx 37^\circ$).
 
-   Clone the template:
 
-    ```sh
-    # Do it everytime you want to start a new project
-    # Clone the template somewhere
-    mkdir ~/src && cd ~/src
-    git clone --recursive https://github.com/ricardoquesada/esp-idf-arduino-bluepad32-template.git my_project
-    ```
 
-   Export the ESP-IDF environment variables in your shell:
 
-    ```sh
-    # Do it everytime you open a new shell
-    # Optional: add it in your ~/.bashrc or ~/.profile
-    source ~/esp/esp-idf/export.sh
-    ```
 
-   And finally compile and install your project.
+#### Tabel Parameter Akhir Kendali LQI & Yaw PI
 
-    ```sh
-    # Compile it
-    cd ~/src/my_project
-    idf.py build
+| Parameter / State | Nilai Mode Standstill (Default) | Nilai Mode Driving | Satuan / Keterangan |
+| --- | --- | --- | --- |
+| Bobot LQI `Q_pos` | `200.0` | `80.0` | Penalti error posisi translasi |
+| Bobot LQI `Q_vel` | `10.0` | `8.0` | Penalti error kecepatan roda |
+| Bobot LQI `Q_theta` | `600.0` | `500.0` | Penalti sudut kemiringan *pitch* |
+| Bobot LQI `Q_thetaDot` | `1.0` | `1.0` | Penalti kecepatan sudut *pitch* |
+| Bobot LQI `Q_int_pos` | `65.0` | `28.0` | Penalti integral posisi (*steady-state error*) |
+| Bobot Usaha `R_WEIGHT` | `8.0` | `7.0` | Penalti tegangan kendali motor |
+| `KP_YAW_RATE` / `KI_YAW_RATE` | `1.40` / `3.50` | `1.40` / `3.50` | `V/(rad/s)` dan `V/rad` (mode belok aktif) |
+| `KP_YAW_HOLD` / `KI_YAW_HOLD` / `KD_YAW_HOLD` | `4.00` / `3.50` / `0.45` | `4.00` / `3.50` / `0.45` | Kontroler pengunci arah (*heading hold*) |
+| `MAX_SPEED_MPS` / `MAX_ACCEL_MPS2` | `0.25` / `0.50` | `0.25` / `0.50` | Batas kecepatan (`m/s`) & akselerasi (`m/s²`) |
+| 
 
-    # Flash + open debug terminal
-    idf.py flash monitor
-    ```
+ <!-- |  |  |  | -->
 
-[toolchain-deps]: https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/linux-setup.html
+## 6. Hasil Pengujian & Data Eksperimen
 
-[ttyusb0]: https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/establish-serial-connection.html#linux-dialout-group
+### 6a. Grafik Serial Plotter
 
-## Using 3rd party Arduino libraries
 
-To include 3rd party Arduino libraries in your project, you have to:
+### 6b. Tabel Pengujian Performa di Lintasan
 
-* Add them to the `components` folder.
-* Add `CMakeLists.txt` file inside the component's folder
+| Percobaan Ke- | Target Jarak (m) | Jarak Tempuh Aktual (m) | Waktu Tempuh (detik) | Kecepatan Rata-Rata (m/s) | Sudut Pitch Maksimum (°) | Status (Berhasil / Jatuh) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Berhasil / Jatuh]` |
+| 2 | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Berhasil / Jatuh]` |
+| 3 | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Berhasil / Jatuh]` |
+| 4 | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Berhasil / Jatuh]` |
+| 5 | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Isi]` | `[Berhasil / Jatuh]` |
 
-Let's use a real case as an example:
 
-### Example: Adding ESP32Servo
+## 7. Analisis Kendala & Evaluasi
 
-Suppose you want to use [ESP32Servo] project. The first thing to notice is that the source files are placed
-in the `src` folder. We have to create a `CMakeLists.txt` file that tells ESP-IDF to look for the sources
-in the `src` folder.
+Berdasarkan perancangan dan implementasi sistem pada dokumentasi teknis, terdapat empat kendala rekayasa utama beserta solusi yang telah diterapkan:
 
-Example:
+1. **Deadzone & Gesekan Statis (*Stiction*) Gearbox Motor DC**
+* **Kendala:** Rasio reduksi gearbox motor JGA25-370 (`46.8:1`) menimbulkan hambatan gesek statis dan *back-EMF* yang menyebabkan motor tidak merespons tegangan kecil di sekitar titik nol (*zero crossing*), sehingga memicu osilasi kecil (*limit cycle*) saat robot diam.
 
-```sh
-# 1) We clone ESP32Servo into components folder
-cd components
-git clone https://github.com/madhephaestus/ESP32Servo.git
-cd ESP32Servo
-```
 
-And now create these files inside `components/ESP32Servo` folder:
+* **Solusi yang Diterapkan:** Menambahkan kompensasi *deadband* bertahap (`DEADBAND_DUTY = 0.015` pada jendela tegangan `U_DEADBAND_MIN = 0.50 V`) ke sinyal PWM 25 kHz serta melipat kompensasi *back-EMF* parsial (`EMF_COMP_FRAC = 0.65`) ke dalam penguatan kecepatan `K[1]` dan `K[3]` agar loop kendali tidak melawan redaman mekanis gearbox.
 
-```sh
-# 2) Create CMakeLists.txt file
-# Copy & paste the following lines to the terminal:
-cat << EOF > CMakeLists.txt
-idf_component_register(SRC_DIRS "src"
-                    INCLUDE_DIRS "src"
-                    REQUIRES "arduino")
-EOF
-```
 
-Finally, update the dependencies in the `main/CMakeLists.txt`. E.g:
 
-```sh
-cd main
-edit CMakeLists.txt
-```
 
-...and append `ESP32Servo` to `REQUIRES`. The `main/CMakeLists.txt` should look like this:
+2. **Getaran Mekanis & Distorsi Akselerasi Linear pada IMU**
+* **Kendala:** Getaran motor DC dan permukaan lintasan menimbulkan *noise* frekuensi tinggi pada accelerometer, sedangkan akselerasi mendadak saat robot maju/mundur mengacaukan pembacaan vektor gravitasi.
 
-```cmake
-idf_component_register(SRCS "${srcs}"
-        INCLUDE_DIRS "."
-        REQUIRES "${requires}" "ESP32Servo")
-```
 
-And that's it. Now you can include `ESP32Servo` from your code. E.g:
+* **Solusi yang Diterapkan:** Menerapkan tapis **2nd-order Butterworth Biquad LPF** (cutoff 45 Hz untuk accelerometer, 80 Hz untuk gyroscope), mengisolasi eksekusi sensor 800 Hz pada **Core 1** agar bebas dari latensi interupsi Wi-Fi pada **Core 0**, serta memperbesar kovarians pengukuran $R$ secara dinamis pada **Attitude Kalman Filter** saat terjadi lonjakan akselerasi linear.
 
-```cpp
-// Add this include in your arduino_main.cpp file
-#include <ESP32Servo.h>
-```
 
-[esp32servo]: https://github.com/madhephaestus/ESP32Servo.git
 
-## Further info
 
-* [Bluepad32 for Arduino](https://bluepad32.readthedocs.io/en/latest/plat_arduino/)
-* [Arduino as ESP-IDF component](https://docs.espressif.com/projects/arduino-esp32/en/latest/esp-idf_component.html)
-* [ESP-IDF VSCode plugin](https://docs.espressif.com/projects/esp-idf/en/latest/esp32/get-started/vscode-setup.html)
+3. **Titik Berat (*Center of Gravity*) Tinggi & Risiko *Backflip* Saat Terdorong**
+* **Kendala:** Penempatan paket baterai 3S 18650 di bagian atas sasis menempatkan pusat massa pada ketinggian `L_COM = 0.064 m` di atas poros roda, sehingga dorongan eksternal mendadak berisiko menyebabkan respons balik berlebihan (*backflip*) jika kontroler memaksakan kembali ke titik posisi awal secara agresif.
 
-## Support
 
-* [Discord][discord]: any question? Ask them on our Discord server.
+* **Solusi yang Diterapkan:** Memasukkan momen inersia efektif ($J_{\text{eff}} = I_{\text{body}} + M_{\text{body}} \cdot L_{\text{COM}}^2$) ke model matriks LQI, menerapkan **Tilt-Priority Blending** (mengurangi prioritas posisi mulai sudut $8^\circ$ dan beralih 100% ke pemulihan sudut di atas $22^\circ$), serta membatasi error umpan balik kecepatan maksimum pada `±0.20 m/s`.
 
-[discord]: https://discord.gg/r5aMn6Cw5q
+
+
+
+4. **Penurunan Tegangan Baterai (*Voltage Sag*)**
+* **Kendala:** Penarikan arus tinggi secara tiba-tiba oleh kedua motor saat menyeimbangkan diri menurunkan tegangan baterai 3S, yang secara langsung memperkecil torsi aktual pada nilai *duty cycle* PWM yang sama dan berisiko merusak sel baterai jika turun di bawah batas aman.
+
+
+* **Solusi yang Diterapkan:** Membaca tegangan baterai secara *real-time* (20 Hz) via sensor **INA226** dengan *exponential smoothing* (`vBatt = 0.8·vBatt + 0.2·vMeas`), menormalisasi perhitungan *duty cycle* PWM terhadap tegangan baterai aktual ($\text{duty} = \vert{}v\vert{} / V_{\text{batt}} + \text{bias}$), serta memasang proteksi *undervoltage disarm* otomatis pada `9.9 V` (3,3 V/sel) setelah *debounce* 1,5 detik.
+
+
+
+
+
+---
+
+## 8. Kesimpulan & Video Demonstrasi
+
+### Kesimpulan
+
+* Arsitektur pemrosesan *dual-core* pada **ESP32-S3-N16R8** berhasil memisahkan eksekusi kendali deterministik 800/400 Hz pada Core 1 dari komunikasi **Wi-Fi SoftAP WebSocket** 20 Hz pada Core 0 tanpa gangguan *jitter*.
+
+
+* Kombinasi **Butterworth Biquad LPF**, **Attitude Kalman Filter** dinamis, dan **Velocity Kalman Filter** mampu meredam noise mekanis IMU serta memisahkan coupling gerakan *pitch* dari pembacaan *quadrature encoder*.
+
+
+* Implementasi kendali **LQI 5-state** yang dilengkapi kompensasi *deadband* motor, *Tilt-Priority Blending*, normalisasi tegangan baterai **INA226**, dan proteksi *failsafe* (kemiringan $> 37^\circ$, *timeout* IMU 50 ms, serta batas tegangan rendah `9.9 V`) menghasilkan sistem keseimbangan yang aman dan responsif.
+
+
+
+### Tautan Video Demonstrasi
+
+* **Link Video Uji Coba Robot:** `[Tempelkan Tautan Google Drive / YouTube Video Demo di Sini]`
