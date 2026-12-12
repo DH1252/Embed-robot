@@ -10,7 +10,7 @@
 
 | No. | Nama lengkap | NRP |
 | --- | --- | --- |
-| 1 | Muhammad Sayyid T | 5024241013 |
+| 1 | Muhammad Sayyid Tsabit | 5024241013 |
 | 2 | Faruq Awliya Labiib | 5024241020 |
 | 3 | Dharon Yusuf Fuadi | 5024241043 |
 
